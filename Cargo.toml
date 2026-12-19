@@ -1,0 +1,39 @@
+[package]
+name = "blood-anything"
+version = "0.1.0"
+edition = "2024"
+description = "Demo port of rust-anything's verified incremental migration workflow for Blood lang (preview until Blood compiler ships)."
+license = "MIT"
+readme = "README.md"
+homepage = "https://github.com/agnogad/blood-anything"
+repository = "https://github.com/agnogad/blood-anything"
+keywords = ["blood", "blood-lang", "migration", "demo", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = ["bin/", "package.json", "package-lock.json", ".github/", "blood-demo/"]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ binary-ext }"
+pkg-fmt = "bin"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+allow_attributes_without_reason = "deny"
+redundant_clone = "warn"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+cast_possible_truncation = "warn"
+cast_precision_loss = "warn"
+cast_sign_loss = "warn"
+cast_lossless = "warn"
+await_holding_lock = "deny"
+large_futures = "warn"
+fn_params_excessive_bools = "deny"
+dbg_macro = "deny"
+todo = "warn"

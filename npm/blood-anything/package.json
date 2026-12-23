@@ -1,0 +1,34 @@
+{
+  "name": "blood-anything",
+  "version": "0.0.0",
+  "description": "Rewrite TypeScript/JavaScript, Python, C, Go, Ruby, Java, Kotlin, PHP, C#, Swift, Rust or PowerShell apps in Blood lang, one verified piece at a time, using the real Blood compiler.",
+  "keywords": [
+    "blood",
+    "blood-lang",
+    "migration",
+    "rewrite",
+    "algebraic-effects",
+    "compiler",
+    "cli",
+    "mcp"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/agnogad/blood-anything.git"
+  },
+  "homepage": "https://github.com/agnogad/blood-anything",
+  "bugs": {
+    "url": "https://github.com/agnogad/blood-anything/issues"
+  },
+  "bin": {
+    "blood-anything": "bin/blood-anything.js"
+  },
+  "files": [
+    "bin",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

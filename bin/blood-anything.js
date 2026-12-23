@@ -1,93 +1,64 @@
 #!/usr/bin/env node
-import { spawnSync } from "node:child_process";
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+'use strict'
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const pkgRoot = path.resolve(__dirname, "..");
-const exeName = process.platform === "win32" ? "blood-anything.exe" : "blood-anything";
+const fs = require('node:fs')
+const path = require('node:path')
+const { spawnSync } = require('node:child_process')
 
-function findNativeBinary() {
-  const candidates = [
-    path.join(pkgRoot, "target", "release", exeName),
-    path.join(pkgRoot, "target", "debug", exeName),
-  ];
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
-      return candidate;
-    }
+const pkg = require('../package.json')
+const exe = process.platform === 'win32' ? 'blood-anything.exe' : 'blood-anything'
+const glibc = process.report?.getReport?.()?.header?.glibcVersionRuntime
+const musl = process.platform === 'linux' && !glibc
+const key = `${process.platform}-${process.arch}${musl ? '-musl' : ''}`
+
+// A bundled release has no optionalDependencies and must never pick up a
+// binary from another package version. Source checkouts keep
+// optionalDependencies and may use a local cargo build.
+const bundled = !pkg.optionalDependencies
+
+function find() {
+  if (bundled) {
+    const local = path.join(__dirname, '..', 'binaries', key, exe)
+    return fs.existsSync(local) ? local : null
   }
-  const pathEnv = process.env.PATH || "";
-  for (const dir of pathEnv.split(path.delimiter)) {
-    if (!dir) continue;
-    const candidate = path.join(dir, exeName);
-    if (fs.existsSync(candidate)) {
-      return candidate;
-    }
+  try {
+    const dir = path.dirname(require.resolve(`blood-anything-${key}/package.json`))
+    const bin = path.join(dir, exe)
+    if (fs.existsSync(bin)) return bin
+  } catch {}
+  const root = path.resolve(__dirname, '..')
+  for (const profile of ['release', 'debug']) {
+    const local = path.join(root, 'target', profile, exe)
+    if (fs.existsSync(local)) return local
   }
-  return null;
+  return null
 }
 
-const nativeBin = findNativeBinary();
-const args = process.argv.slice(2);
-
-if (nativeBin) {
-  const result = spawnSync(nativeBin, args, { stdio: "inherit" });
-  if (result.error) {
-    console.error(`error: failed to launch ${nativeBin}: ${result.error.message}`);
-    process.exit(1);
-  }
-  process.exit(result.status ?? 1);
-}
-
-// Lightweight fallback when installed via npm without the Rust binary on PATH.
-const cmd = args[0] || "help";
-const wantsJson = args.includes("--json");
-
-if (cmd === "-V" || cmd === "--version" || cmd === "version") {
-  console.log("blood-anything 0.1.0 (demo, npm-fallback)");
-  process.exit(0);
-}
-
-if (cmd === "doctor") {
-  if (wantsJson) {
-    console.log(
-      JSON.stringify({
-        mode: "demo",
-        launcher: "npm-fallback",
-        native_binary: null,
-        blood_compiler: null,
-        compiler_status: "blood-lang-unreleased",
-        node: process.version,
-      }),
-    );
+const bin = find()
+if (!bin) {
+  const known = ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64', 'win32-x64'].includes(key)
+  if (!known) {
+    console.error(
+      `blood-anything: no prebuilt binary for ${key}${musl ? ' (the Linux binaries need glibc)' : ''}.\n` +
+        'Install it with Cargo instead: cargo install blood-anything',
+    )
+  } else if (bundled) {
+    console.error(`blood-anything: missing bundled binary for ${key}. Reinstall blood-anything.`)
   } else {
-    console.log("[DEMO] blood-anything doctor (npm fallback)");
-    console.log("  native binary  : NOT FOUND (install via `cargo install blood-anything` for full CLI)");
-    console.log("  blood compiler : NOT FOUND (Blood lang not released yet -> DEMO mode)");
-    console.log(`  node           : ${process.version}`);
+    console.error(
+      `blood-anything: the binary package blood-anything-${key} is not installed. ` +
+        'Install blood-anything again without --omit=optional or --no-optional, or run: cargo install blood-anything',
+    )
   }
-  process.exit(0);
+  process.exit(1)
 }
 
-if (cmd === "help" || cmd === "-h" || cmd === "--help") {
-  console.log(`blood-anything [DEMO] — npm launcher (0.1.0)
-
-Blood lang is not released yet. For the full native CLI (analyze, bridge,
-record, build, diff, gate, mcp, demo), install the Cargo package:
-
-  cargo install blood-anything
-
-Available in fallback mode:
-  blood-anything --version
-  blood-anything doctor [--json]
-  blood-anything help
-`);
-  process.exit(0);
+const result = spawnSync(bin, process.argv.slice(2), { stdio: 'inherit' })
+if (result.error) {
+  console.error(`blood-anything: ${result.error.message}`)
+  process.exit(1)
 }
-
-console.error(
-  `error: '${cmd}' requires the native blood-anything binary. Install it with: cargo install blood-anything`,
-);
-process.exit(1);
+if (result.signal) {
+  process.kill(process.pid, result.signal)
+}
+process.exit(result.status ?? 1)

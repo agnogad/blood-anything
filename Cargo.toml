@@ -2,14 +2,14 @@
 name = "blood-anything"
 version = "0.1.0"
 edition = "2024"
-description = "Demo port of rust-anything's verified incremental migration workflow for Blood lang (preview until Blood compiler ships)."
+rust-version = "1.88"
+description = "Rewrite apps in Blood lang one verified piece at a time: analyze, bridge, record, build, replay, gate."
 license = "MIT"
 readme = "README.md"
-homepage = "https://github.com/agnogad/blood-anything"
 repository = "https://github.com/agnogad/blood-anything"
-keywords = ["blood", "blood-lang", "migration", "demo", "cli"]
+keywords = ["blood", "blood-lang", "migration", "cli", "algebraic-effects"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = ["bin/", "package.json", "package-lock.json", ".github/", "blood-demo/"]
+exclude = ["bin/", "npm/", "scripts/", "package.json", "package-lock.json", ".github/", "blood-demo/"]
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ binary-ext }"

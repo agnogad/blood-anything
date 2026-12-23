@@ -1,7 +1,12 @@
 mod analyze;
+mod blood;
+mod cases;
 mod cli;
 mod fs_util;
+mod json;
 mod mcp;
+mod process;
+mod sha256;
 mod workflow;
 
 use analyze::{analyze_repo, format_analysis_human, format_analysis_json};
@@ -10,8 +15,8 @@ use std::env;
 use std::path::Path;
 use std::process::ExitCode;
 use workflow::{
-    RULES_TEXT, cmd_bridge, cmd_build, cmd_clean, cmd_demo, cmd_diff, cmd_doctor, cmd_gate,
-    cmd_map, cmd_package, cmd_record, cmd_report, cmd_setup, cmd_shadow,
+    RULES_TEXT, cmd_bench, cmd_bridge, cmd_build, cmd_clean, cmd_demo, cmd_diff, cmd_doctor,
+    cmd_fuzz, cmd_gate, cmd_map, cmd_package, cmd_record, cmd_report, cmd_setup, cmd_shadow,
 };
 
 fn require_unit<'a>(positionals: &'a [String], cmd: &str) -> Result<&'a str, String> {
@@ -23,23 +28,24 @@ fn require_unit<'a>(positionals: &'a [String], cmd: &str) -> Result<&'a str, Str
 
 fn run() -> Result<bool, String> {
     let args = parse_args(env::args().collect())?;
+    let opts = &args.options;
     match args.command.as_str() {
         "help" => {
             print!("{HELP_TEXT}");
             Ok(true)
         }
         "version" => {
-            println!("blood-anything {VERSION} (demo)");
+            println!("blood-anything {VERSION}");
             Ok(true)
         }
         "doctor" => {
-            println!("{}", cmd_doctor(args.json));
+            println!("{}", cmd_doctor(opts));
             Ok(true)
         }
         "analyze" => {
             let target = args.positionals.first().map_or(".", String::as_str);
             let report = analyze_repo(Path::new(target))?;
-            if args.json {
+            if opts.json {
                 println!("{}", format_analysis_json(&report));
             } else {
                 print!("{}", format_analysis_human(&report));
@@ -48,60 +54,60 @@ fn run() -> Result<bool, String> {
         }
         "bridge" => {
             let unit = require_unit(&args.positionals, "bridge")?;
-            println!("{}", cmd_bridge(&args.cwd, unit, args.force, args.json)?);
+            println!("{}", cmd_bridge(opts, unit)?);
             Ok(true)
         }
         "record" => {
             let unit = require_unit(&args.positionals, "record")?;
-            println!(
-                "{}",
-                cmd_record(&args.cwd, unit, args.cases_file.as_deref(), args.json)?
-            );
+            println!("{}", cmd_record(opts, unit)?);
             Ok(true)
         }
         "build" => {
             let unit = require_unit(&args.positionals, "build")?;
-            println!("{}", cmd_build(&args.cwd, unit, args.json)?);
+            println!("{}", cmd_build(opts, unit)?);
             Ok(true)
         }
         "diff" => {
             let unit = require_unit(&args.positionals, "diff")?;
-            println!("{}", cmd_diff(&args.cwd, unit, args.json)?);
-            Ok(true)
+            let (passed, text) = cmd_diff(opts, unit)?;
+            println!("{text}");
+            Ok(passed)
         }
         "bench" => {
             let unit = require_unit(&args.positionals, "bench")?;
-            println!("[DEMO] bench '{unit}': skipped — Blood compiler/runtime not released yet.");
+            println!("{}", cmd_bench(opts, unit)?);
             Ok(true)
         }
         "fuzz" => {
             let unit = require_unit(&args.positionals, "fuzz")?;
-            println!("[DEMO] fuzz '{unit}': skipped — Blood compiler/runtime not released yet.");
-            Ok(true)
+            let (passed, text) = cmd_fuzz(opts, unit)?;
+            println!("{text}");
+            Ok(passed)
         }
         "shadow" => {
             let unit = require_unit(&args.positionals, "shadow")?;
-            println!("{}", cmd_shadow(&args.cwd, unit)?);
-            Ok(true)
+            let (passed, text) = cmd_shadow(opts, unit)?;
+            println!("{text}");
+            Ok(passed)
         }
         "gate" => {
             let unit = require_unit(&args.positionals, "gate")?;
-            let (passed, text) = cmd_gate(&args.cwd, unit, args.json)?;
+            let (passed, text) = cmd_gate(opts, unit)?;
             println!("{text}");
             Ok(passed)
         }
         "package" => {
             let unit = require_unit(&args.positionals, "package")?;
-            println!("{}", cmd_package(&args.cwd, unit)?);
+            println!("{}", cmd_package(opts, unit)?);
             Ok(true)
         }
         "report" => {
             let unit = require_unit(&args.positionals, "report")?;
-            println!("{}", cmd_report(&args.cwd, unit)?);
+            println!("{}", cmd_report(opts, unit)?);
             Ok(true)
         }
         "map" => {
-            println!("{}", cmd_map(&args.cwd, args.json)?);
+            println!("{}", cmd_map(opts)?);
             Ok(true)
         }
         "rules" => {
@@ -109,15 +115,15 @@ fn run() -> Result<bool, String> {
             Ok(true)
         }
         "setup" => {
-            println!("{}", cmd_setup());
+            println!("{}", cmd_setup(opts)?);
             Ok(true)
         }
         "clean" => {
-            println!("{}", cmd_clean(&args.cwd)?);
+            println!("{}", cmd_clean(opts)?);
             Ok(true)
         }
         "demo" => {
-            println!("{}", cmd_demo(&args.cwd)?);
+            println!("{}", cmd_demo(opts)?);
             Ok(true)
         }
         "mcp" => {

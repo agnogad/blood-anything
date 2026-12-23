@@ -1,0 +1,173 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+      - name: Install Blood compiler
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.19
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  build:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, npm: linux-x64 }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, npm: linux-arm64 }
+          - { os: macos-latest, target: aarch64-apple-darwin, npm: darwin-arm64 }
+          - { os: macos-latest, target: x86_64-apple-darwin, npm: darwin-x64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, npm: win32-x64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Check the tag matches Cargo.toml
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          name="blood-anything-$GITHUB_REF_NAME-${{ matrix.target }}"
+          bin="target/${{ matrix.target }}/release/blood-anything"
+          [ -f "$bin.exe" ] && bin="$bin.exe"
+          ext=""
+          case "$bin" in *.exe) ext=".exe" ;; esac
+          mkdir -p "dist/$name" "npm-bin/npm-${{ matrix.npm }}"
+          cp "$bin" README.md LICENSE CHANGELOG.md "dist/$name/"
+          cp "$bin" "dist/blood-anything-${{ matrix.target }}${ext}"
+          cp "$bin" "npm-bin/npm-${{ matrix.npm }}/"
+          cd dist
+          if [ "$RUNNER_OS" = "Windows" ]; then 7z a "$name.zip" "$name" > /dev/null; else tar czf "$name.tar.gz" "$name"; fi
+          rm -rf "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-${{ matrix.npm }}
+          path: npm-bin/npm-${{ matrix.npm }}/*
+          if-no-files-found: error
+
+  github:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum -- * > SHA256SUMS)
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '/^## /{ if (on) exit; if (index($0, "## " v " ") == 1) { on = 1; next } } on' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            printf 'Release %s\n' "$GITHUB_REF_NAME" > notes.md
+          fi
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+            gh release edit "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+          fi
+
+  npm:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - run: npm install -g npm@latest
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: npm-*
+          path: npm-bin
+      - name: Pack and verify the npm tarball
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          dir=$(node scripts/npm-packages.mjs "$version" npm-bin npm-out --bundle)
+          if npm view "blood-anything@$version" version > /dev/null 2>&1; then
+            echo "blood-anything@$version is already on npm"
+            echo "skip_publish=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tarball=$(npm pack "$dir" --silent)
+          tar -tzf "$tarball" > "$RUNNER_TEMP/npm-files"
+          for bin in "$dir"/binaries/*/blood-anything*; do
+            grep -Fx "package/${bin#"$dir"/}" "$RUNNER_TEMP/npm-files"
+          done
+          npm install --prefix "$RUNNER_TEMP/check-cli" --no-audit --ignore-scripts --omit=optional "./$tarball"
+          "$RUNNER_TEMP/check-cli/node_modules/.bin/blood-anything" --version | grep -Fx "blood-anything $version"
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+          echo "skip_publish=false" >> "$GITHUB_OUTPUT"
+        id: pack
+      - name: Publish to npm (trusted publishing)
+        if: steps.pack.outputs.skip_publish == 'false'
+        run: npm publish "${{ steps.pack.outputs.tarball }}" --access public
+
+  crates:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish to crates.io (trusted publishing)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if curl -sf -A "blood-anything-release (github.com/agnogad/blood-anything)" \
+              "https://crates.io/api/v1/crates/blood-anything/$version" > /dev/null; then
+            echo "blood-anything $version is already on crates.io"
+          else
+            cargo publish --locked
+          fi

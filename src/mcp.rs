@@ -1,106 +1,562 @@
 use crate::analyze::{analyze_repo, format_analysis_json};
-use crate::fs_util::json_str;
-use crate::workflow::{cmd_doctor, cmd_gate};
+use crate::cli::{Options, VERSION};
+use crate::json::{self, Json};
+use crate::workflow::{
+    cmd_bench, cmd_bridge, cmd_build, cmd_diff, cmd_doctor, cmd_fuzz, cmd_gate, cmd_map,
+    cmd_record, cmd_report, cmd_shadow,
+};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
-fn extract_json_string(line: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let start = line.find(&needle)? + needle.len();
-    let rest = line[start..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut escaped = false;
-    for ch in rest.chars() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            return Some(out);
-        } else {
-            out.push(ch);
-        }
-    }
-    None
+fn id_for_response(value: &Json) -> Option<Json> {
+    value.get("id").cloned()
 }
 
-fn extract_json_id(line: &str) -> String {
-    let needle = "\"id\"";
-    let Some(pos) = line.find(needle) else {
-        return "null".to_string();
-    };
-    let rest = line[pos + needle.len()..].trim_start();
-    let Some(rest) = rest.strip_prefix(':') else {
-        return "null".to_string();
-    };
-    let rest = rest.trim_start();
-    if let Some(after_quote) = rest.strip_prefix('"')
-        && let Some(end) = after_quote.find('"')
-    {
-        return json_str(&after_quote[..end]);
+fn error_response(id: Json, code: i64, message: &str) -> String {
+    Json::object(vec![
+        ("jsonrpc", Json::string("2.0")),
+        ("id", id),
+        (
+            "error",
+            Json::object(vec![
+                ("code", Json::Int(code)),
+                ("message", Json::string(message)),
+            ]),
+        ),
+    ])
+    .to_compact_string()
+}
+
+fn result_response(id: Json, result: Json) -> String {
+    Json::object(vec![
+        ("jsonrpc", Json::string("2.0")),
+        ("id", id),
+        ("result", result),
+    ])
+    .to_compact_string()
+}
+
+fn text_result(text: &str, is_error: bool) -> Json {
+    let mut entries = vec![(
+        "content",
+        Json::Array(vec![Json::object(vec![
+            ("type", Json::string("text")),
+            ("text", Json::string(text)),
+        ])]),
+    )];
+    if is_error {
+        entries.push(("isError", Json::Bool(true)));
     }
-    let digits: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '-')
-        .collect();
-    if digits.is_empty() {
-        "null".to_string()
-    } else {
-        digits
+    Json::object(entries)
+}
+
+fn schema(properties: Vec<(&str, &str)>, required: Vec<&str>) -> Json {
+    let props = Json::Object(
+        properties
+            .into_iter()
+            .map(|(name, kind)| {
+                (
+                    name.to_string(),
+                    Json::object(vec![("type", Json::string(kind))]),
+                )
+            })
+            .collect(),
+    );
+    let mut entries = vec![("type", Json::string("object")), ("properties", props)];
+    if !required.is_empty() {
+        entries.push((
+            "required",
+            Json::Array(required.into_iter().map(Json::string).collect()),
+        ));
+    }
+    Json::object(entries)
+}
+
+fn string_prop(properties: Vec<(&str, &str)>, required: Vec<&str>) -> Json {
+    schema(properties, required)
+}
+
+fn tools_list() -> Json {
+    let tools = vec![
+        Json::object(vec![
+            ("name", Json::string("blood_doctor")),
+            (
+                "description",
+                Json::string("Check Blood compiler, Clang and local runtime status."),
+            ),
+            ("inputSchema", schema(Vec::new(), Vec::new())),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_analyze")),
+            (
+                "description",
+                Json::string("Analyze a repository and return a ranked Blood migration plan."),
+            ),
+            (
+                "inputSchema",
+                string_prop(vec![("path", "string")], Vec::new()),
+            ),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_bridge")),
+            (
+                "description",
+                Json::string(
+                    "Scaffold a Blood unit package under blood/<unit> (package.blood, src/port.blood, cases/, manifest).",
+                ),
+            ),
+            (
+                "inputSchema",
+                schema(
+                    vec![
+                        ("unit", "string"),
+                        ("cwd", "string"),
+                        ("cmd", "string"),
+                        ("force", "boolean"),
+                    ],
+                    vec!["unit"],
+                ),
+            ),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_record")),
+            (
+                "description",
+                Json::string(
+                    "Record baseline cases for a unit from a JSONL cases file, optionally capturing outputs from an original command.",
+                ),
+            ),
+            (
+                "inputSchema",
+                schema(
+                    vec![
+                        ("unit", "string"),
+                        ("cases", "string"),
+                        ("cmd", "string"),
+                        ("cwd", "string"),
+                    ],
+                    vec!["unit", "cases"],
+                ),
+            ),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_build")),
+            (
+                "description",
+                Json::string("Compile a Blood unit with the real blood compiler."),
+            ),
+            (
+                "inputSchema",
+                string_prop(vec![("unit", "string"), ("cwd", "string")], vec!["unit"]),
+            ),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_diff")),
+            (
+                "description",
+                Json::string("Replay recorded cases against the compiled Blood port."),
+            ),
+            (
+                "inputSchema",
+                string_prop(vec![("unit", "string"), ("cwd", "string")], vec!["unit"]),
+            ),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_gate")),
+            (
+                "description",
+                Json::string(
+                    "Run definition-of-done checks: manifest, safe source, blood check/build/test, replay and fresh-input differential checks.",
+                ),
+            ),
+            (
+                "inputSchema",
+                schema(
+                    vec![
+                        ("unit", "string"),
+                        ("cwd", "string"),
+                        ("cmd", "string"),
+                        ("iterations", "integer"),
+                        ("seed", "integer"),
+                    ],
+                    vec!["unit"],
+                ),
+            ),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_report")),
+            (
+                "description",
+                Json::string("Run the gate and write REPORT.md for a unit."),
+            ),
+            (
+                "inputSchema",
+                string_prop(vec![("unit", "string"), ("cwd", "string")], vec!["unit"]),
+            ),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_map")),
+            (
+                "description",
+                Json::string("List scaffolded units under blood/ with their status."),
+            ),
+            (
+                "inputSchema",
+                string_prop(vec![("cwd", "string")], Vec::new()),
+            ),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_shadow")),
+            (
+                "description",
+                Json::string(
+                    "Compare the original command and the port side by side on recorded cases.",
+                ),
+            ),
+            (
+                "inputSchema",
+                schema(
+                    vec![("unit", "string"), ("cwd", "string"), ("cmd", "string")],
+                    vec!["unit"],
+                ),
+            ),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_fuzz")),
+            (
+                "description",
+                Json::string(
+                    "Differential-fuzz the port against the original command with deterministic fresh inputs.",
+                ),
+            ),
+            (
+                "inputSchema",
+                schema(
+                    vec![
+                        ("unit", "string"),
+                        ("cwd", "string"),
+                        ("cmd", "string"),
+                        ("iterations", "integer"),
+                        ("seed", "integer"),
+                    ],
+                    vec!["unit"],
+                ),
+            ),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_bench")),
+            (
+                "description",
+                Json::string(
+                    "Benchmark recorded cases against the compiled port (and original command when recorded).",
+                ),
+            ),
+            (
+                "inputSchema",
+                schema(
+                    vec![
+                        ("unit", "string"),
+                        ("cwd", "string"),
+                        ("cmd", "string"),
+                        ("iterations", "integer"),
+                    ],
+                    vec!["unit"],
+                ),
+            ),
+        ]),
+    ];
+    Json::object(vec![("tools", Json::Array(tools))])
+}
+
+struct ToolArgs<'a> {
+    value: &'a Json,
+}
+
+impl<'a> ToolArgs<'a> {
+    fn new(value: &'a Json) -> Self {
+        Self { value }
+    }
+
+    fn str(&self, key: &str) -> Option<&'a str> {
+        self.value.get_str(key)
+    }
+
+    fn usize(&self, key: &str) -> Option<usize> {
+        let raw = self.value.get_i64(key)?;
+        usize::try_from(raw).ok()
+    }
+
+    fn u64(&self, key: &str) -> Option<u64> {
+        let raw = self.value.get_i64(key)?;
+        u64::try_from(raw).ok()
+    }
+
+    fn bool(&self, key: &str) -> Option<bool> {
+        self.value.get_bool(key)
+    }
+
+    fn strings(&self, key: &str) -> Option<Vec<String>> {
+        let items = self.value.get(key)?.as_array()?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            out.push(item.as_str()?.to_string());
+        }
+        Some(out)
+    }
+
+    fn options(&self) -> Options {
+        Options {
+            json: true,
+            cwd: std::path::PathBuf::from(self.str("cwd").unwrap_or(".")),
+            ..Options::default()
+        }
     }
 }
 
-fn handle_request(line: &str) -> Option<String> {
-    let method = extract_json_string(line, "method")?;
-    let id = extract_json_id(line);
+fn require_unit<'a>(args: &'a ToolArgs<'a>) -> Result<&'a str, Json> {
+    args.str("unit")
+        .filter(|unit| !unit.trim().is_empty())
+        .ok_or_else(|| text_result("missing required argument \"unit\"", true))
+}
 
-    let result = match method.as_str() {
-        "initialize" => {
-            "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"blood-anything\",\"version\":\"0.1.0\"}}".to_string()
-        }
-        "notifications/initialized" => return None,
-        "tools/list" => {
-            "{\"tools\":[{\"name\":\"blood_doctor\",\"description\":\"Check Blood compiler and runtime status (demo mode).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"blood_analyze\",\"description\":\"Analyze a repo and propose a Blood migration plan.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}},{\"name\":\"blood_gate\",\"description\":\"Run demo gate checks on a Blood unit.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"unit\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"}},\"required\":[\"unit\"]}}]}".to_string()
-        }
-        "tools/call" => {
-            let name = extract_json_string(line, "name").unwrap_or_default();
-            let text = match name.as_str() {
-                "blood_doctor" => cmd_doctor(true),
-                "blood_analyze" => {
-                    let path = extract_json_string(line, "path").unwrap_or_else(|| ".".to_string());
-                    match analyze_repo(Path::new(&path)) {
-                        Ok(report) => format_analysis_json(&report),
-                        Err(err) => format!("{{\"error\": {}}}", json_str(&err)),
-                    }
-                }
-                "blood_gate" => {
-                    let unit = extract_json_string(line, "unit").unwrap_or_default();
-                    let cwd = extract_json_string(line, "cwd").unwrap_or_else(|| ".".to_string());
-                    match cmd_gate(Path::new(&cwd), &unit, true) {
-                        Ok((_, out)) => out,
-                        Err(err) => format!("{{\"error\": {}}}", json_str(&err)),
-                    }
-                }
-                other => format!("{{\"error\": {}}}", json_str(&format!("unknown tool: {other}"))),
+fn run_tool(name: &str, args: &ToolArgs<'_>) -> Result<Json, Json> {
+    match name {
+        "blood_doctor" => {
+            let opts = Options {
+                json: true,
+                ..Options::default()
             };
-            format!(
-                "{{\"content\":[{{\"type\":\"text\",\"text\":{}}}]}}",
-                json_str(&text)
+            Ok(text_result(&cmd_doctor(&opts), false))
+        }
+        "blood_analyze" => {
+            let path = args.str("path").unwrap_or(".");
+            match analyze_repo(Path::new(path)) {
+                Ok(report) => Ok(text_result(&format_analysis_json(&report), false)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_bridge" => {
+            let unit = require_unit(args)?;
+            let mut opts = args.options();
+            opts.force = args.bool("force").unwrap_or(false);
+            opts.cmd = args.str("cmd").map(str::to_string);
+            opts.effects = args.strings("effects");
+            // blood_bridge only accepts effects/cmd/force, so validate them by
+            // calling the workflow directly after clearing unrelated options.
+            match cmd_bridge(&opts, unit) {
+                Ok(out) => Ok(text_result(&out, false)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_record" => {
+            let unit = require_unit(args)?;
+            let Some(cases) = args.str("cases") else {
+                return Ok(text_result(
+                    &Json::object(vec![(
+                        "error",
+                        Json::string("missing required argument \"cases\""),
+                    )])
+                    .to_compact_string(),
+                    true,
+                ));
+            };
+            let mut opts = args.options();
+            opts.cases_file = Some(std::path::PathBuf::from(cases));
+            opts.cmd = args.str("cmd").map(str::to_string);
+            match cmd_record(&opts, unit) {
+                Ok(out) => Ok(text_result(&out, false)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_build" => {
+            let unit = require_unit(args)?;
+            let opts = args.options();
+            match cmd_build(&opts, unit) {
+                Ok(out) => Ok(text_result(&out, false)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_diff" => {
+            let unit = require_unit(args)?;
+            let opts = args.options();
+            match cmd_diff(&opts, unit) {
+                Ok((passed, out)) => Ok(text_result(&out, !passed)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_gate" => {
+            let unit = require_unit(args)?;
+            let mut opts = args.options();
+            opts.cmd = args.str("cmd").map(str::to_string);
+            opts.iterations = args.usize("iterations");
+            opts.seed = args.u64("seed");
+            match cmd_gate(&opts, unit) {
+                Ok((passed, out)) => Ok(text_result(&out, !passed)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_report" => {
+            let unit = require_unit(args)?;
+            let opts = args.options();
+            match cmd_report(&opts, unit) {
+                Ok(out) => Ok(text_result(&out, false)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_map" => {
+            let opts = args.options();
+            match cmd_map(&opts) {
+                Ok(out) => Ok(text_result(&out, false)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_shadow" => {
+            let unit = require_unit(args)?;
+            let mut opts = args.options();
+            opts.cmd = args.str("cmd").map(str::to_string);
+            match cmd_shadow(&opts, unit) {
+                Ok((passed, out)) => Ok(text_result(&out, !passed)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_fuzz" => {
+            let unit = require_unit(args)?;
+            let mut opts = args.options();
+            opts.cmd = args.str("cmd").map(str::to_string);
+            opts.iterations = args.usize("iterations");
+            opts.seed = args.u64("seed");
+            match cmd_fuzz(&opts, unit) {
+                Ok((passed, out)) => Ok(text_result(&out, !passed)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_bench" => {
+            let unit = require_unit(args)?;
+            let mut opts = args.options();
+            opts.cmd = args.str("cmd").map(str::to_string);
+            opts.iterations = args.usize("iterations");
+            match cmd_bench(&opts, unit) {
+                Ok(out) => Ok(text_result(&out, false)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        other => Err(text_result(&format!("unknown tool: {other}"), true)),
+    }
+}
+
+pub fn handle_request(line: &str) -> String {
+    let value = match json::parse(line) {
+        Ok(value) => value,
+        Err(err) => return error_response(Json::Null, -32700, &format!("Parse error: {err}")),
+    };
+    if value.as_object().is_none() {
+        return error_response(Json::Null, -32600, "Invalid Request");
+    }
+    let Some(method) = value.get_str("method") else {
+        return error_response(Json::Null, -32600, "Invalid Request: missing method");
+    };
+    let id = id_for_response(&value);
+    let params = value.get("params").cloned().unwrap_or(Json::Null);
+
+    // Notifications have no id and must not produce a response.
+    if method.starts_with("notifications/") && id.is_none() {
+        return String::new();
+    }
+    let response_id = id.unwrap_or(Json::Null);
+
+    match method {
+        "initialize" => {
+            let protocol = params.get_str("protocolVersion").unwrap_or("2024-11-05");
+            result_response(
+                response_id,
+                Json::object(vec![
+                    ("protocolVersion", Json::string(protocol)),
+                    (
+                        "capabilities",
+                        Json::object(vec![("tools", Json::object(Vec::new()))]),
+                    ),
+                    (
+                        "serverInfo",
+                        Json::object(vec![
+                            ("name", Json::string("blood-anything")),
+                            ("version", Json::string(VERSION)),
+                        ]),
+                    ),
+                ]),
             )
         }
-        _ => {
-            return Some(format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32601,\"message\":\"method not found\"}}}}"
-            ));
+        "notifications/initialized" | "initialized" => String::new(),
+        "ping" => result_response(response_id, Json::object(Vec::new())),
+        "tools/list" => result_response(response_id, tools_list()),
+        "tools/call" => {
+            let Some(name) = params.get_str("name") else {
+                return error_response(response_id, -32602, "tools/call requires params.name");
+            };
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| Json::Object(Vec::new()));
+            if arguments.as_object().is_none() {
+                return error_response(
+                    response_id,
+                    -32602,
+                    "tools/call params.arguments must be an object",
+                );
+            }
+            match run_tool(name, &ToolArgs::new(&arguments)) {
+                Ok(result) => result_response(response_id, result),
+                Err(tool_error) => {
+                    // Unknown tools are protocol errors; runtime tool failures
+                    // are returned as text_result(..., true).
+                    let message = tool_error
+                        .get("content")
+                        .and_then(Json::as_array)
+                        .and_then(|items| items.first())
+                        .and_then(|item| item.get_str("text"))
+                        .unwrap_or("tool failed");
+                    if let Some(rest) = message.strip_prefix("unknown tool:") {
+                        error_response(response_id, -32602, &format!("Unknown tool:{}", rest))
+                    } else {
+                        result_response(response_id, tool_error)
+                    }
+                }
+            }
         }
-    };
-
-    Some(format!(
-        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}"
-    ))
+        other => error_response(response_id, -32601, &format!("Method not found: {other}")),
+    }
 }
 
 pub fn run_mcp_stdio() -> Result<(), String> {
@@ -111,12 +567,14 @@ pub fn run_mcp_stdio() -> Result<(), String> {
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(reply) = handle_request(&line) {
-            writeln!(stdout, "{reply}").map_err(|err| format!("stdout write error: {err}"))?;
-            stdout
-                .flush()
-                .map_err(|err| format!("stdout flush error: {err}"))?;
+        let reply = handle_request(&line);
+        if reply.is_empty() {
+            continue;
         }
+        writeln!(stdout, "{reply}").map_err(|err| format!("stdout write error: {err}"))?;
+        stdout
+            .flush()
+            .map_err(|err| format!("stdout flush error: {err}"))?;
     }
     Ok(())
 }
@@ -124,12 +582,108 @@ pub fn run_mcp_stdio() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs_util::write_file_atomic;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn responds_to_initialize_and_tools_list() {
-        let init = handle_request(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#).unwrap();
-        assert!(init.contains("\"blood-anything\""));
-        let list = handle_request(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
-        assert!(list.contains("blood_doctor"));
+        let init = handle_request(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#);
+        let parsed = json::parse(&init).unwrap();
+        assert_eq!(
+            parsed
+                .get("result")
+                .and_then(|r| r.get("serverInfo"))
+                .and_then(|s| s.get_str("name")),
+            Some("blood-anything")
+        );
+        assert_eq!(parsed.get("id"), Some(&Json::Int(1)));
+
+        let list = handle_request(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
+        let parsed = json::parse(&list).unwrap();
+        let tools = parsed
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(Json::as_array)
+            .unwrap();
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool.get_str("name") == Some("blood_doctor"))
+        );
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool.get_str("name") == Some("blood_gate"))
+        );
+    }
+
+    #[test]
+    fn handles_notifications_without_response_and_reports_errors() {
+        assert!(
+            handle_request(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_empty()
+        );
+        let parse_err = handle_request("{not json");
+        let parsed = json::parse(&parse_err).unwrap();
+        assert_eq!(
+            parsed.get("error").and_then(|e| e.get_i64("code")),
+            Some(-32700)
+        );
+        let unknown = handle_request(r#"{"jsonrpc":"2.0","id":"x","method":"bogus"}"#);
+        let parsed = json::parse(&unknown).unwrap();
+        assert_eq!(
+            parsed.get("error").and_then(|e| e.get_i64("code")),
+            Some(-32601)
+        );
+        assert_eq!(parsed.get("id"), Some(&Json::string("x")));
+    }
+
+    #[test]
+    fn calls_doctor_and_analyze_tools() {
+        let doctor = handle_request(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"blood_doctor","arguments":{}}}"#,
+        );
+        let parsed = json::parse(&doctor).unwrap();
+        assert!(
+            parsed
+                .get("result")
+                .and_then(|r| r.get("content"))
+                .is_some()
+        );
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("blood-anything-mcp-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        write_file_atomic(&dir.join("a.py"), "print('hi')\n").unwrap();
+        let request = Json::object(vec![
+            ("jsonrpc", Json::string("2.0")),
+            ("id", Json::Int(4)),
+            ("method", Json::string("tools/call")),
+            (
+                "params",
+                Json::object(vec![
+                    ("name", Json::string("blood_analyze")),
+                    (
+                        "arguments",
+                        Json::object(vec![("path", Json::string(dir.display().to_string()))]),
+                    ),
+                ]),
+            ),
+        ])
+        .to_compact_string();
+        let analyzed = handle_request(&request);
+        let parsed = json::parse(&analyzed).unwrap();
+        let text = parsed
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(Json::as_array)
+            .and_then(|items| items.first())
+            .and_then(|item| item.get_str("text"))
+            .unwrap();
+        assert!(text.contains("Console"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

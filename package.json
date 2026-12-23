@@ -1,9 +1,26 @@
 {
   "name": "blood-anything",
   "version": "0.1.0",
-  "description": "Demo port of rust-anything's verified incremental migration workflow for Blood lang (preview until Blood compiler ships).",
+  "description": "Rewrite TypeScript/JavaScript, Python, C, Go, Ruby, Java, Kotlin, PHP, C#, Swift, Rust or PowerShell apps in Blood lang, one verified piece at a time, using the real Blood compiler.",
+  "keywords": [
+    "blood",
+    "blood-lang",
+    "migration",
+    "rewrite",
+    "algebraic-effects",
+    "compiler",
+    "cli",
+    "mcp"
+  ],
   "license": "MIT",
-  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/agnogad/blood-anything.git"
+  },
+  "homepage": "https://github.com/agnogad/blood-anything",
+  "bugs": {
+    "url": "https://github.com/agnogad/blood-anything/issues"
+  },
   "bin": {
     "blood-anything": "bin/blood-anything.js"
   },
@@ -15,25 +32,15 @@
   "engines": {
     "node": ">=18.0.0"
   },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/agnogad/blood-anything.git"
-  },
-  "homepage": "https://github.com/agnogad/blood-anything",
-  "bugs": {
-    "url": "https://github.com/agnogad/blood-anything/issues"
-  },
-  "keywords": [
-    "blood",
-    "blood-lang",
-    "rust-anything",
-    "migration",
-    "algebraic-effects",
-    "demo",
-    "cli"
-  ],
   "scripts": {
     "start": "node bin/blood-anything.js",
     "test": "node bin/blood-anything.js --version && node bin/blood-anything.js doctor --json"
+  },
+  "optionalDependencies": {
+    "blood-anything-darwin-arm64": "0.1.0",
+    "blood-anything-darwin-x64": "0.1.0",
+    "blood-anything-linux-arm64": "0.1.0",
+    "blood-anything-linux-x64": "0.1.0",
+    "blood-anything-win32-x64": "0.1.0"
   }
 }

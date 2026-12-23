@@ -5,38 +5,27 @@ use std::process::Command;
 
 pub const SKIP_DIRS: &[&str] = &[
     ".git",
+    ".hg",
+    ".svn",
+    ".blood",
+    ".venv",
+    ".tox",
+    ".pytest_cache",
+    ".gradle",
+    ".idea",
+    ".vs",
     "target",
     "node_modules",
     "dist",
     "build",
+    "out",
     ".next",
     ".cache",
     "vendor",
+    "coverage",
     "__pycache__",
+    "blood-demo",
 ];
-
-pub fn json_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
-                let code = c as u32;
-                out.push_str(&format!("\\u{code:04x}"));
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-pub fn json_str(input: &str) -> String {
-    format!("\"{}\"", json_escape(input))
-}
 
 pub fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent()
@@ -45,10 +34,24 @@ pub fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
         fs::create_dir_all(parent)
             .map_err(|err| format!("failed to create directory {}: {err}", parent.display()))?;
     }
-    fs::write(path, content).map_err(|err| format!("failed to write {}: {err}", path.display()))
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp-{}", std::process::id()));
+    fs::write(&tmp_path, content)
+        .map_err(|err| format!("failed to write {}: {err}", tmp_path.display()))?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to replace {}: {err}", path.display()));
+    }
+    Ok(())
 }
 
 pub fn collect_files(root: &Path, max_files: usize) -> Result<Vec<PathBuf>, String> {
+    if root.is_file() {
+        return Ok(vec![root.to_path_buf()]);
+    }
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
 
@@ -95,17 +98,49 @@ pub fn count_lines(path: &Path) -> usize {
     }
 }
 
+fn is_executable(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 pub fn find_in_path(bin: &str) -> Option<PathBuf> {
+    if bin.contains('/') || bin.contains('\\') {
+        let path = PathBuf::from(bin);
+        if is_executable(&path) {
+            return Some(path);
+        }
+        #[cfg(windows)]
+        {
+            let exe = PathBuf::from(format!("{bin}.exe"));
+            if is_executable(&exe) {
+                return Some(exe);
+            }
+        }
+        return None;
+    }
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
         let candidate = dir.join(bin);
-        if candidate.is_file() {
+        if is_executable(&candidate) {
             return Some(candidate);
         }
         #[cfg(windows)]
         {
             let exe = dir.join(format!("{bin}.exe"));
-            if exe.is_file() {
+            if is_executable(&exe) {
                 return Some(exe);
             }
         }
@@ -114,8 +149,8 @@ pub fn find_in_path(bin: &str) -> Option<PathBuf> {
 }
 
 pub fn tool_version(bin: &str, arg: &str) -> Option<String> {
-    find_in_path(bin)?;
-    let output = Command::new(bin).arg(arg).output().ok()?;
+    let path = find_in_path(bin)?;
+    let output = Command::new(&path).arg(arg).output().ok()?;
     if !output.status.success() {
         return Some("present".to_string());
     }
@@ -148,23 +183,54 @@ pub fn sanitize_unit_name(raw: &str) -> Result<String, String> {
             "invalid unit name '{trimmed}': use ASCII letters, digits, '-' or '_'"
         ));
     }
+    let Some(first) = trimmed.chars().next() else {
+        return Err("unit name cannot be empty".to_string());
+    };
+    if !first.is_ascii_alphabetic() {
+        return Err(format!(
+            "invalid unit name '{trimmed}': must start with an ASCII letter"
+        ));
+    }
+    if trimmed.len() > 64 {
+        return Err(format!(
+            "invalid unit name '{trimmed}': must be at most 64 characters"
+        ));
+    }
+    if matches!(trimmed, "std" | "blood") {
+        return Err(format!(
+            "invalid unit name '{trimmed}': reserved by the Blood compiler"
+        ));
+    }
     Ok(trimmed.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn escapes_json_strings() {
-        assert_eq!(json_escape("a\"b\\c\n"), "a\\\"b\\\\c\\n");
-    }
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn validates_unit_names() {
         assert_eq!(sanitize_unit_name("math-core").unwrap(), "math-core");
+        assert_eq!(sanitize_unit_name("parser_2").unwrap(), "parser_2");
         assert!(sanitize_unit_name("../evil").is_err());
         assert!(sanitize_unit_name("a/b").is_err());
         assert!(sanitize_unit_name("").is_err());
+        assert!(sanitize_unit_name("2fast").is_err());
+        assert!(sanitize_unit_name("std").is_err());
+    }
+
+    #[test]
+    fn writes_files_atomically_and_creates_parents() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("blood-anything-fs-{nanos}"));
+        let path = dir.join("nested").join("file.txt");
+        write_file_atomic(&path, "first").unwrap();
+        write_file_atomic(&path, "second").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

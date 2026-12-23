@@ -3,147 +3,278 @@ use std::path::PathBuf;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub const HELP_TEXT: &str = "\
-blood-anything [DEMO] — Rewrite TS/JS, Python, C, Go, Ruby, Java, Kotlin, PHP, C#,
+blood-anything — Rewrite TS/JS, Python, C, Go, Ruby, Java, Kotlin, PHP, C#, Swift,
 Rust or PowerShell apps in Blood lang, one verified piece at a time.
 
-NOTE: Blood lang is not generally released yet. Until a stable `blood`/`bloodc`
-compiler ships, commands run in honest DEMO mode with real repo analysis,
-Blood algebraic-effect scaffolding, and simulated replay/gate checks.
+Uses the real Blood compiler (`blood` 0.0.19+) for build, check and test, and
+replays recorded inputs against the compiled Blood port.
 
 Usage: blood-anything <COMMAND> [OPTIONS]
 
 Commands:
   analyze  1. Map a repository and write a ranked, ordered Blood migration plan
-  bridge   2. Scaffold a Blood unit with effect signatures (`needs`/`fails`)
-  record   3a. Record baseline cases into cases/cases.jsonl
-  build    3b. Build the Blood unit (demo syntax check + simulated artifact)
-  diff     3c. Replay recorded cases against the Blood unit (demo replay)
-  bench    3d. Benchmark summary (demo placeholder until bloodc ships)
-  fuzz     3e. Extra-seed fuzz summary (demo placeholder until bloodc ships)
-  shadow   4. Generate a side-by-side shadow wrapper template
-  gate     5. Check the definition of done for a Blood port unit
-  package  6. Lay out installable package metadata (never publishes)
-  report   Write a unit's demo REPORT.md
-  map      Show every scaffolded unit under blood/
-  doctor   Check Blood compiler status and local runtimes
+  bridge   2. Scaffold a Blood unit package with effect signatures (`needs`/`fails`)
+  record   3a. Record baseline cases into cases/cases.jsonl (optionally running --cmd)
+  build    3b. Compile the Blood unit with `blood build`
+  diff     3c. Replay recorded cases against the compiled Blood port
+  bench    3d. Benchmark the port (and the original with --cmd or recorded oracle)
+  fuzz     3e. Differential fuzz the port against the original command
+  shadow   4. Compare the original command and the port side by side
+  gate     5. Run the definition-of-done checks for a Blood port unit
+  package  6. Build a distributable folder with checksum metadata (never publishes)
+  report   Write a unit's REPORT.md with the gate results
+  map      Show every scaffolded unit under blood/ with its status
+  doctor   Check Blood compiler, Clang and local runtime status
   rules    Show Blood port rules (algebraic effects, zero unsafe, linear types)
-  setup    Print MCP / coding-agent setup snippet
-  clean    Remove simulated target artifacts under blood/
-  demo     Run the full end-to-end demo loop in ./blood-demo (or --cwd <dir>)
+  setup    Print or write the MCP / coding-agent setup config
+  clean    Remove build caches and target artifacts under blood/
+  demo     Run the full end-to-end loop in ./blood-demo (or --cwd <dir>)
   mcp      Serve core steps as MCP tools over stdio
   help     Print this message
 
 Options:
-  --json         Emit machine-readable JSON
-  --cwd <dir>    Target workspace directory (default: .)
-  --force        Overwrite existing scaffolded files
-  -h, --help     Print help
-  -V, --version  Print version
+  --json              Emit machine-readable JSON
+  --cwd <dir>         Target workspace directory (default: .)
+  --force             Overwrite existing scaffolded files
+  --cmd <command>     Original program command (reads stdin, writes stdout)
+  --cases <file>      JSONL case file for record
+  --effects <list>    Comma-separated suggested effects for bridge
+  --iterations <n>    Iterations for bench (default 20) or fuzz (default 50)
+  --seed <n>          Deterministic seed for fuzz and gate differential inputs
+  --write             Write .mcp.json for setup
+  -h, --help          Print help
+  -V, --version       Print version
 
-Loop per unit: analyze -> bridge -> record -> port src/port.blood -> build -> diff -> shadow -> gate
+Loop per unit: analyze -> bridge -> record -> port src/port.blood -> build -> diff -> shadow -> gate -> report
 ";
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub json: bool,
+    pub force: bool,
+    pub cwd: PathBuf,
+    pub cases_file: Option<PathBuf>,
+    pub cmd: Option<String>,
+    pub iterations: Option<usize>,
+    pub seed: Option<u64>,
+    pub write: bool,
+    pub effects: Option<Vec<String>>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            json: false,
+            force: false,
+            cwd: PathBuf::from("."),
+            cases_file: None,
+            cmd: None,
+            iterations: None,
+            seed: None,
+            write: false,
+            effects: None,
+        }
+    }
+}
+
+impl Options {
+    #[cfg(test)]
+    pub fn for_cwd(cwd: &str) -> Self {
+        Self {
+            cwd: PathBuf::from(cwd),
+            ..Self::default()
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ParsedArgs {
     pub command: String,
     pub positionals: Vec<String>,
-    pub json: bool,
-    pub force: bool,
-    pub cwd: PathBuf,
-    pub cases_file: Option<PathBuf>,
+    pub options: Options,
 }
 
 pub fn parse_args(args: Vec<String>) -> Result<ParsedArgs, String> {
     let mut iter = args.into_iter().skip(1);
-    let Some(first) = iter.next() else {
-        return Ok(ParsedArgs {
-            command: "help".to_string(),
-            positionals: Vec::new(),
-            json: false,
-            force: false,
-            cwd: PathBuf::from("."),
-            cases_file: None,
-        });
-    };
-
-    if first == "-h" || first == "--help" {
-        return Ok(ParsedArgs {
-            command: "help".to_string(),
-            positionals: Vec::new(),
-            json: false,
-            force: false,
-            cwd: PathBuf::from("."),
-            cases_file: None,
-        });
-    }
-    if first == "-V" || first == "--version" {
-        return Ok(ParsedArgs {
-            command: "version".to_string(),
-            positionals: Vec::new(),
-            json: false,
-            force: false,
-            cwd: PathBuf::from("."),
-            cases_file: None,
-        });
-    }
-
+    let mut command: Option<String> = None;
     let mut positionals = Vec::new();
-    let mut json = false;
-    let mut force = false;
-    let mut cwd = PathBuf::from(".");
-    let mut cases_file = None;
+    let mut options = Options::default();
 
     while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--json" => json = true,
-            "--force" => force = true,
-            "-h" | "--help" => {
-                return Ok(ParsedArgs {
-                    command: "help".to_string(),
-                    positionals: Vec::new(),
-                    json: false,
-                    force: false,
-                    cwd: PathBuf::from("."),
-                    cases_file: None,
-                });
+        if let Some(rest) = arg.strip_prefix("--") {
+            let (name, inline_value) = match rest.split_once('=') {
+                Some((name, value)) => (name, Some(value.to_string())),
+                None => (rest, None),
+            };
+            let mut take_value = |flag: &str| -> Result<String, String> {
+                if let Some(value) = inline_value.clone() {
+                    Ok(value)
+                } else {
+                    iter.next()
+                        .ok_or_else(|| format!("missing value after --{flag}"))
+                }
+            };
+            let reject_value = |flag: &str| -> Result<(), String> {
+                if inline_value.is_some() {
+                    Err(format!("flag --{flag} does not take a value"))
+                } else {
+                    Ok(())
+                }
+            };
+            match name {
+                "json" => {
+                    reject_value(name)?;
+                    options.json = true;
+                }
+                "force" => {
+                    reject_value(name)?;
+                    options.force = true;
+                }
+                "write" => {
+                    reject_value(name)?;
+                    options.write = true;
+                }
+                "help" => {
+                    reject_value(name)?;
+                    return Ok(help_args());
+                }
+                "version" => {
+                    reject_value(name)?;
+                    return Ok(version_args());
+                }
+                "cwd" => {
+                    options.cwd = PathBuf::from(take_value(name)?);
+                }
+                "cases" => {
+                    options.cases_file = Some(PathBuf::from(take_value(name)?));
+                }
+                "cmd" => {
+                    options.cmd = Some(take_value(name)?);
+                }
+                "effects" => {
+                    let raw = take_value(name)?;
+                    let effects: Vec<String> = raw
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|effect| !effect.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    if effects.is_empty() {
+                        return Err("--effects requires at least one effect name".to_string());
+                    }
+                    for effect in &effects {
+                        let valid = effect
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.')
+                            && effect
+                                .chars()
+                                .next()
+                                .is_some_and(|ch| ch.is_ascii_alphabetic());
+                        if !valid {
+                            return Err(format!("invalid effect name '{effect}'"));
+                        }
+                    }
+                    options.effects = Some(effects);
+                }
+                "iterations" => {
+                    let raw = take_value(name)?;
+                    let parsed = raw
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid value for --iterations: '{raw}'"))?;
+                    if parsed == 0 {
+                        return Err("--iterations must be greater than zero".to_string());
+                    }
+                    options.iterations = Some(parsed);
+                }
+                "seed" => {
+                    let raw = take_value(name)?;
+                    let parsed = raw
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid value for --seed: '{raw}'"))?;
+                    options.seed = Some(parsed);
+                }
+                other => return Err(format!("unknown flag: --{other}")),
             }
-            "-V" | "--version" => {
-                return Ok(ParsedArgs {
-                    command: "version".to_string(),
-                    positionals: Vec::new(),
-                    json: false,
-                    force: false,
-                    cwd: PathBuf::from("."),
-                    cases_file: None,
-                });
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            match arg.as_str() {
+                "-h" => return Ok(help_args()),
+                "-V" => return Ok(version_args()),
+                other => return Err(format!("unknown flag: {other}")),
             }
-            "--cwd" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| "missing value after --cwd".to_string())?;
-                cwd = PathBuf::from(value);
-            }
-            "--cases" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| "missing value after --cases".to_string())?;
-                cases_file = Some(PathBuf::from(value));
-            }
-            other if other.starts_with('-') => {
-                return Err(format!("unknown flag: {other}"));
-            }
-            other => positionals.push(other.to_string()),
+        }
+        if command.is_none() {
+            command = Some(arg);
+        } else {
+            positionals.push(arg);
         }
     }
 
-    Ok(ParsedArgs {
-        command: first,
+    let command = command.unwrap_or_else(|| "help".to_string());
+    let parsed = ParsedArgs {
+        command,
         positionals,
-        json,
-        force,
-        cwd,
-        cases_file,
-    })
+        options,
+    };
+    validate_options(&parsed)?;
+    Ok(parsed)
+}
+
+fn help_args() -> ParsedArgs {
+    ParsedArgs {
+        command: "help".to_string(),
+        positionals: Vec::new(),
+        options: Options::default(),
+    }
+}
+
+fn version_args() -> ParsedArgs {
+    ParsedArgs {
+        command: "version".to_string(),
+        positionals: Vec::new(),
+        options: Options::default(),
+    }
+}
+
+fn validate_options(parsed: &ParsedArgs) -> Result<(), String> {
+    let opts = &parsed.options;
+    let cmd = parsed.command.as_str();
+    let allowed = |flag: &str, commands: &[&str]| -> Result<(), String> {
+        if commands.contains(&cmd) {
+            Ok(())
+        } else {
+            Err(format!(
+                "flag --{flag} is not valid for `{cmd}` (valid for: {})",
+                commands.join(", ")
+            ))
+        }
+    };
+    if opts.cases_file.is_some() {
+        allowed("cases", &["record"])?;
+    }
+    if opts.cmd.is_some() {
+        allowed(
+            "cmd",
+            &["bridge", "record", "shadow", "fuzz", "bench", "gate"],
+        )?;
+    }
+    if opts.iterations.is_some() {
+        allowed("iterations", &["bench", "fuzz", "gate"])?;
+    }
+    if opts.seed.is_some() {
+        allowed("seed", &["fuzz", "gate"])?;
+    }
+    if opts.effects.is_some() {
+        allowed("effects", &["bridge"])?;
+    }
+    if opts.write {
+        allowed("write", &["setup"])?;
+    }
+    if opts.force {
+        allowed("force", &["bridge"])?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -164,18 +295,67 @@ mod tests {
         let parsed = parse_args(args).unwrap();
         assert_eq!(parsed.command, "bridge");
         assert_eq!(parsed.positionals, vec!["parser"]);
-        assert_eq!(parsed.cwd, PathBuf::from("/tmp/demo"));
-        assert!(parsed.json);
-        assert!(parsed.force);
+        assert_eq!(parsed.options.cwd, PathBuf::from("/tmp/demo"));
+        assert!(parsed.options.json);
+        assert!(parsed.options.force);
     }
 
     #[test]
-    fn rejects_unknown_flag() {
+    fn parses_inline_values_and_lists() {
+        let args = vec![
+            "blood-anything".to_string(),
+            "record".to_string(),
+            "greet".to_string(),
+            "--cmd=node original.mjs".to_string(),
+            "--cases=/tmp/in.jsonl".to_string(),
+        ];
+        let parsed = parse_args(args).unwrap();
+        assert_eq!(parsed.options.cmd.as_deref(), Some("node original.mjs"));
+        assert_eq!(
+            parsed.options.cases_file,
+            Some(PathBuf::from("/tmp/in.jsonl"))
+        );
+
+        let parsed = parse_args(vec![
+            "blood-anything".to_string(),
+            "bridge".to_string(),
+            "g".to_string(),
+            "--effects".to_string(),
+            "Fs, Console".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.options.effects,
+            Some(vec!["Fs".to_string(), "Console".to_string()])
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_flags_and_invalid_usage() {
         let args = vec![
             "blood-anything".to_string(),
             "doctor".to_string(),
             "--bogus".to_string(),
         ];
         assert!(parse_args(args).is_err());
+        assert!(
+            parse_args(vec![
+                "blood-anything".to_string(),
+                "doctor".to_string(),
+                "--cases".to_string(),
+                "x".to_string(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args(vec![
+                "blood-anything".to_string(),
+                "bench".to_string(),
+                "g".to_string(),
+                "--iterations".to_string(),
+                "0".to_string(),
+            ])
+            .is_err()
+        );
     }
 }

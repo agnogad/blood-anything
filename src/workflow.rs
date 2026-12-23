@@ -1373,11 +1373,17 @@ pub fn cmd_fuzz(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
     let failed = failures.len();
     let passed = failed == 0;
     let mut kept = 0usize;
+    let mut provenance_updated = false;
     if opts.keep && !regression_cases.is_empty() {
+        let integrity_was_ok = check_integrity(&opts.cwd, &paths, &manifest, &cases).ok();
         let mut all_cases = cases;
         kept = merge_cases(&mut all_cases, regression_cases);
         if kept > 0 {
             write_cases(&paths.cases, &all_cases)?;
+            if integrity_was_ok {
+                write_recording_meta(&opts.cwd, &paths, &manifest, &all_cases, VERSION)?;
+                provenance_updated = true;
+            }
         }
     }
     let _ = crate::audit::append_event(
@@ -1386,7 +1392,7 @@ pub fn cmd_fuzz(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
         Some(&manifest.unit),
         if passed { "pass" } else { "fail" },
         &format!(
-            "{matched}/{} fresh inputs matched (seed {seed}, kept {kept})",
+            "{matched}/{} fresh inputs matched (seed {seed}, kept {kept}, provenance_updated={provenance_updated})",
             inputs.len()
         ),
     );
@@ -1409,6 +1415,7 @@ pub fn cmd_fuzz(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
                 Json::Int(i64::try_from(failed).unwrap_or(i64::MAX)),
             ),
             ("kept", Json::Int(i64::try_from(kept).unwrap_or(i64::MAX))),
+            ("provenance_updated", Json::Bool(provenance_updated)),
             ("original_cmd", Json::string(&command)),
             ("failures", Json::Array(failures)),
         ])
@@ -1444,6 +1451,9 @@ pub fn cmd_fuzz(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
                 "  kept {kept} failing input(s) in {} (source=fuzz)\n",
                 paths.cases.display()
             ));
+        }
+        if provenance_updated {
+            out.push_str("  updated recorded-from.json for the appended regression cases\n");
         }
         out
     };
@@ -2357,6 +2367,62 @@ mod tests {
         let package = cmd_package(&opts, "greet").unwrap();
         assert!(package.contains("Packaged 'greet'"));
         assert!(dir.join("blood/greet/dist/greet/bin/greet").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fuzz_keep_appends_failing_cases_and_preserves_provenance() {
+        if find_compiler().is_none() || find_in_path("node").is_none() {
+            eprintln!("skipping: blood compiler or node not installed");
+            return;
+        }
+        let dir = temp_dir("fuzz-keep");
+        fs::create_dir_all(&dir).unwrap();
+        let opts = Options::for_cwd(dir.to_str().unwrap());
+        cmd_demo(&opts).unwrap();
+        let wrong_port = r#"namespace greet
+
+pub fn port_greet(input: str) -> str {
+    "wrong"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = read_stdin()?
+    std.sys.Stdio.write_out(port_greet(input))?
+    0
+}
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    buf.to_str()?
+}
+"#;
+        write(&dir.join("blood/greet/src/port.blood"), wrong_port);
+        let fuzz_opts = Options {
+            iterations: Some(6),
+            seed: Some(11),
+            keep: true,
+            json: true,
+            ..opts
+        };
+        let (ok, text) = cmd_fuzz(&fuzz_opts, "greet").unwrap();
+        assert!(!ok, "wrong port must fail fuzz");
+        let parsed = crate::json::parse(&text).unwrap();
+        let kept = parsed.get_i64("kept").unwrap_or(0);
+        assert!(kept > 0);
+        assert_eq!(parsed.get_bool("provenance_updated"), Some(true));
+        let cases = load_cases(&dir.join("blood/greet/cases/cases.jsonl")).unwrap();
+        assert!(
+            cases
+                .iter()
+                .any(|case| case.source.as_deref() == Some("fuzz"))
+        );
+        let (paths, manifest) = load_unit(&dir, "greet").unwrap();
+        assert!(
+            check_integrity(&dir, &paths, &manifest, &cases).ok(),
+            "fuzz --keep should keep valid provenance"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -219,7 +219,7 @@ TypeScript / JavaScript · Python · C · Go · Ruby · Java · Kotlin · PHP ·
 | `diff <unit>` | Replay recorded cases against the compiled Blood binary; exact stdout and exit code match, mismatches grouped by cause with first-diff location (`--all` lists every failure). Writes `.blood-anything/last-diff.json`. |
 | `drift <unit>` | Re-run `original_cmd` on every recorded case and fail if any original answer changed or recording provenance is tampered/invalid. |
 | `shadow <unit>` | Run the original command and compiled port side by side; writes `shadow-report.{json,md}` with mismatch groups. |
-| `fuzz <unit>` | Differential-fuzz with semantic generators (unicode, JSON, shell, numeric edge cases, mutations; `--iterations`, `--seed`); `--keep` appends failing inputs as `source=fuzz` regression cases. |
+| `fuzz <unit>` | Differential-fuzz with semantic generators (unicode, JSON, shell, numeric edge cases, mutations; `--iterations`, `--seed`); `--keep` appends failing inputs as `source=fuzz` regression cases and preserves valid provenance. |
 | `bench <unit>` | Time recorded cases against the compiled port (and original when available). |
 | `confidence <unit>` *(alias: `coverage`)* | Score verification evidence, recording integrity, literal cleanliness, gate receipt, and list what is not covered. |
 | `obligations` | List every unit under `blood/` and remaining blockers including provenance, literals, and gate receipt (`--check` exits non-zero if blocked). |

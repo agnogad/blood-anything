@@ -35,7 +35,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `fuzz` gained semantic generators (numeric, unicode, JSON, shell edge cases,
   and mutations) plus `--keep`, which appends failing inputs to
   `cases/cases.jsonl` as `source=fuzz` regression cases with groups and
-  first-diff details.
+  first-diff details; valid recording provenance is updated for appended cases.
 - New `profile [path] --cmd <cmd>` command and measured profiling in `worth-it`:
   Node.js workloads run under V8's `--cpu-prof`, Python workloads under
   `cProfile`; results report hottest functions, locations, share, and an

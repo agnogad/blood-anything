@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./assets/logo.png" alt="blood-anything logo" width="320" />
+  <img src="./assets/logo.png" alt="blood-anything logo" width="480" />
 </p>
 
 # blood-anything

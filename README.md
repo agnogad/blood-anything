@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./assets/logo.png" alt="blood-anything logo" width="320" />
+</p>
+
 # blood-anything
 
 Rewrite TypeScript/JavaScript, Python, C, Go, Ruby, Java, Kotlin, PHP, C#, Swift,

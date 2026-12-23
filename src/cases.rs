@@ -12,6 +12,9 @@ pub struct Case {
     pub args: Vec<String>,
     pub expected: Option<String>,
     pub exit_code: Option<i32>,
+    /// Where the case came from (`edge`, `fuzz`, `manual`, ...). Optional so
+    /// recordings made before provenance existed still parse.
+    pub source: Option<String>,
 }
 
 impl Case {
@@ -29,6 +32,9 @@ impl Case {
         }
         if let Some(exit_code) = self.exit_code {
             entries.push(("exit_code".to_string(), Json::Int(i64::from(exit_code))));
+        }
+        if let Some(source) = &self.source {
+            entries.push(("source".to_string(), Json::Str(source.clone())));
         }
         Json::Object(entries)
     }
@@ -116,6 +122,13 @@ pub fn parse_cases(text: &str) -> Result<Vec<Case>, String> {
                 ));
             }
         };
+        let source = match value.get("source") {
+            Some(Json::Str(source)) if !source.trim().is_empty() => Some(source.clone()),
+            Some(Json::Str(_)) | Some(Json::Null) | None => None,
+            Some(_) => {
+                return Err(format!("cases line {line_no}: \"source\" must be a string"));
+            }
+        };
         if cases.iter().any(|case: &Case| case.id == id) {
             return Err(format!("cases line {line_no}: duplicate case id '{id}'"));
         }
@@ -125,6 +138,7 @@ pub fn parse_cases(text: &str) -> Result<Vec<Case>, String> {
             args,
             expected,
             exit_code,
+            source,
         });
     }
     Ok(cases)
@@ -136,13 +150,116 @@ pub fn load_cases(path: &Path) -> Result<Vec<Case>, String> {
     parse_cases(&text).map_err(|err| format!("{}: {err}", path.display()))
 }
 
-pub fn write_cases(path: &Path, cases: &[Case]) -> Result<(), String> {
+/// Canonical JSONL text for a case list. Provenance hashes this exact text.
+pub fn cases_to_text(cases: &[Case]) -> String {
     let mut out = String::new();
     for case in cases {
         out.push_str(&case.to_json().to_compact_string());
         out.push('\n');
     }
-    write_file_atomic(path, &out)
+    out
+}
+
+pub fn write_cases(path: &Path, cases: &[Case]) -> Result<(), String> {
+    write_file_atomic(path, &cases_to_text(cases))
+}
+
+/// Deterministic edge inputs run by `record --cmd` when no input cases are
+/// supplied, and merged into supplied cases to widen coverage for free.
+pub fn edge_case_seeds() -> Vec<(&'static str, String)> {
+    let long_text = "ab cd ef ".repeat(140);
+    let unicode_line = "çğıöşü çğıöşü merhaba dünya".to_string();
+    let mut seed: u64 = 0x0042_4c4f_4f44;
+    let mut mixed = String::new();
+    for _ in 0..300 {
+        mixed.push_str(pick(
+            &mut seed,
+            &["a", "Z", "9", " ", "\n", "é", "中", "🚀", "\t", "-", "_"],
+        ));
+    }
+    vec![
+        ("empty", String::new()),
+        ("space", " ".to_string()),
+        ("whitespace", " \t\n ".to_string()),
+        ("single-char", "a".to_string()),
+        ("upper", "A".to_string()),
+        ("hello", "hello".to_string()),
+        ("two-words", "hello world".to_string()),
+        ("padded", "  padded  ".to_string()),
+        ("multiline", "line one\nline two\n".to_string()),
+        ("trailing-newline", "value\n".to_string()),
+        ("zero", "0".to_string()),
+        ("neg-zero", "-0".to_string()),
+        ("one", "1".to_string()),
+        ("neg-one", "-1".to_string()),
+        ("int-max", "2147483647".to_string()),
+        ("int-min", "-2147483648".to_string()),
+        ("big-int", "9007199254740993".to_string()),
+        ("float", "3.141592653589793".to_string()),
+        ("neg-float", "-3.14".to_string()),
+        ("sci", "1e3".to_string()),
+        ("nan", "NaN".to_string()),
+        ("infinity", "Infinity".to_string()),
+        ("bool-true", "true".to_string()),
+        ("bool-false", "false".to_string()),
+        ("null", "null".to_string()),
+        ("quotes", "quote \" single ' backtick `".to_string()),
+        ("backslash", "back\\slash\\path".to_string()),
+        ("shell-chars", "$HOME; rm -rf / && echo | cat".to_string()),
+        ("json-object", "{\"a\":1,\"b\":[true,null]}".to_string()),
+        ("json-array", "[1,2,3]".to_string()),
+        ("csv", "a,b,c".to_string()),
+        ("unicode", unicode_line),
+        ("emoji", "emoji 🚀✨ 🧪".to_string()),
+        ("combining", "e\u{0301} à\u{0300}".to_string()),
+        ("mixed", mixed),
+        ("long-1k", "x".repeat(1024)),
+        ("long-spaced", long_text),
+    ]
+}
+
+/// Build complete placeholder cases for the deterministic edge suite.
+pub fn edge_cases() -> Vec<Case> {
+    edge_case_seeds()
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (name, input))| Case {
+            id: format!("edge-{idx:02}-{name}"),
+            input,
+            args: Vec::new(),
+            expected: None,
+            exit_code: None,
+            source: Some("edge".to_string()),
+        })
+        .collect()
+}
+
+/// Append `extra` cases whose `(input, args)` is not already recorded, giving
+/// generated ids a unique suffix when needed.
+pub fn merge_cases(base: &mut Vec<Case>, extra: Vec<Case>) -> usize {
+    let mut added = 0usize;
+    for mut case in extra {
+        if base
+            .iter()
+            .any(|existing| existing.input == case.input && existing.args == case.args)
+        {
+            continue;
+        }
+        if base.iter().any(|existing| existing.id == case.id) {
+            let mut n = 2usize;
+            loop {
+                let candidate = format!("{}-{n}", case.id);
+                if !base.iter().any(|existing| existing.id == candidate) {
+                    case.id = candidate;
+                    break;
+                }
+                n += 1;
+            }
+        }
+        base.push(case);
+        added += 1;
+    }
+    added
 }
 
 pub fn validate_recorded(cases: &[Case]) -> Result<(), String> {
@@ -163,12 +280,32 @@ pub fn generate_inputs(seeds: &[String], count: usize, seed: u64) -> Vec<String>
     } else {
         seed
     };
-    let alphabet: [&str; 70] = [
+    let alphabet: [&str; 78] = [
         "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r",
         "s", "t", "u", "v", "w", "x", "y", "z", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J",
         "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "0", "1",
-        "2", "3", "4", "5", "6", "7", "8", "9", " ", "\n", "\t", "-", "_", "é", "ü", "中",
+        "2", "3", "4", "5", "6", "7", "8", "9", " ", "\n", "\t", "-", "_", "é", "ü", "中", "🚀",
+        "\"", "'", "\\", "(", ")", "{", "}",
     ];
+    let numerics = [
+        "0",
+        "-0",
+        "1",
+        "-1",
+        "2",
+        "2147483647",
+        "-2147483648",
+        "9007199254740991",
+        "-9007199254740992",
+        "1e308",
+        "1e-308",
+        "NaN",
+        "Infinity",
+        "0.1",
+        "0.30000000000000004",
+    ];
+    let wrappers = ["", " ", "\t", "\n", "  "];
+    let unicode_bits = ["é", "ü", "中", "🚀", "e\u{0301}", "\u{200b}"];
     let bases: Vec<String> = if seeds.is_empty() {
         vec![String::new()]
     } else {
@@ -178,7 +315,7 @@ pub fn generate_inputs(seeds: &[String], count: usize, seed: u64) -> Vec<String>
 
     for idx in 0..count {
         let base = &bases[idx % bases.len()];
-        let mutation = pick_index(&mut state, 10);
+        let mutation = pick_index(&mut state, 19);
         let mut chars: Vec<char> = base.chars().take(512).collect();
         let generated = match mutation {
             0 => {
@@ -230,16 +367,107 @@ pub fn generate_inputs(seeds: &[String], count: usize, seed: u64) -> Vec<String>
                 }
                 text
             }
-            8 => {
-                let text: String = chars.iter().collect();
-                text.trim().to_string()
+            8 => base.trim().to_string(),
+            9 => format!("{base}\n"),
+            10 => {
+                let pad = pick(&mut state, &wrappers);
+                format!("{pad}{base}{pad}")
             }
-            _ => {
-                let text: String = chars.iter().collect();
-                format!("{text}\n")
+            11 => {
+                let bit = pick(&mut state, &unicode_bits);
+                match pick_index(&mut state, 4) {
+                    0 => format!("{bit}{base}"),
+                    1 => format!("{base}{bit}"),
+                    2 => format!("{base}{bit}{base}"),
+                    _ => format!("{base}\n{bit}"),
+                }
             }
+            12 => match pick_index(&mut state, 5) {
+                0 => format!("\"{base}\""),
+                1 => format!("'{base}'"),
+                2 => format!("`{base}`"),
+                3 => format!("{base}\\"),
+                _ => format!("${{{base}}}"),
+            },
+            13 => {
+                let numeric = pick(&mut state, &numerics);
+                if base
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '-' | '.' | '+' | 'e' | 'E'))
+                    && !base.is_empty()
+                {
+                    numeric.to_string()
+                } else {
+                    format!("{base}:{numeric}")
+                }
+            }
+            14 => format!(
+                "{{\"value\":\"{}\"}}",
+                base.replace('\\', "\\\\").replace('"', "\\\"")
+            ),
+            15 => {
+                if chars.is_empty() {
+                    pick(&mut state, &numerics).to_string()
+                } else {
+                    let start = pick_index(&mut state, chars.len());
+                    let end = start + 1 + pick_index(&mut state, chars.len() - start);
+                    chars[start..end].iter().collect()
+                }
+            }
+            16 => {
+                let text: String = chars.iter().rev().collect();
+                text
+            }
+            17 => {
+                let bit = pick(&mut state, &unicode_bits);
+                format!("{base}{bit}")
+            }
+            _ => format!("{base}{base}"),
         };
         out.push(generated);
+    }
+    out
+}
+
+/// Held-out inputs for gate: fresh mutations plus one-edit perturbations of
+/// each recorded seed. Deterministic for a given seed so failures replay.
+pub fn generate_held_out(seeds: &[String], count: usize, seed: u64) -> Vec<String> {
+    let mut state = if seed == 0 {
+        0x0048_554c_4c4f_5554
+    } else {
+        seed
+    };
+    let edits = [
+        "0", "1", "-1", " ", "\n", "a", "Z", "é", "🚀", "\"", "\\", "[]", "{}", "null", "true",
+    ];
+    let mut out = generate_inputs(seeds, count, seed);
+    // Replace roughly half with deliberate single edits around recorded seeds.
+    for (idx, item) in out.iter_mut().enumerate() {
+        if idx % 2 == 0 || seeds.is_empty() {
+            continue;
+        }
+        let base = &seeds[(idx + pick_index(&mut state, seeds.len())) % seeds.len()];
+        let edit = pick(&mut state, &edits);
+        let chars: Vec<char> = base.chars().collect();
+        let kind = pick_index(&mut state, 4);
+        let mutated = match kind {
+            0 => format!("{base}{edit}"),
+            1 => format!("{edit}{base}"),
+            2 if !chars.is_empty() => {
+                let pos = pick_index(&mut state, chars.len());
+                let mut out_chars = chars.clone();
+                out_chars[pos] = edit.chars().next().unwrap_or('x');
+                out_chars.into_iter().collect()
+            }
+            _ if !chars.is_empty() => {
+                let pos = pick_index(&mut state, chars.len());
+                let mut out_chars = chars.clone();
+                out_chars.remove(pos);
+                out_chars.into_iter().collect()
+            }
+            _ => format!("{base}{edit}"),
+        };
+        *item = mutated;
     }
     out
 }
@@ -272,6 +500,7 @@ fn next_u64(state: &mut u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn parses_cases_with_defaults_and_aliases() {
@@ -286,6 +515,7 @@ mod tests {
         assert_eq!(cases[1].args, vec!["--flag", "v"]);
         assert_eq!(cases[2].id, "case-3");
         assert_eq!(cases[2].input, "only");
+        assert_eq!(cases[2].source, None);
     }
 
     #[test]
@@ -305,5 +535,29 @@ mod tests {
         assert_eq!(first.len(), 25);
         let other = generate_inputs(&seeds, 25, 43);
         assert_ne!(first, other);
+    }
+
+    #[test]
+    fn edge_suite_is_unique_and_merges_without_duplicates() {
+        let edge = edge_cases();
+        assert!(edge.len() >= 30);
+        assert!(edge.iter().all(|case| case.expected.is_none()));
+        let unique: BTreeSet<&str> = edge.iter().map(|case| case.input.as_str()).collect();
+        assert_eq!(unique.len(), edge.len());
+        let mut base = vec![edge[0].clone()];
+        let added = merge_cases(&mut base, edge.clone());
+        assert_eq!(added, edge.len() - 1);
+        assert_eq!(base.len(), edge.len());
+        let mut again = Vec::new();
+        assert_eq!(merge_cases(&mut again, edge), again.len());
+    }
+
+    #[test]
+    fn held_out_is_deterministic_and_uses_single_edits() {
+        let seeds = vec!["hello".to_string(), "42".to_string()];
+        let first = generate_held_out(&seeds, 40, 9);
+        let second = generate_held_out(&seeds, 40, 9);
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 40);
     }
 }

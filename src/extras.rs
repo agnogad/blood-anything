@@ -1,16 +1,23 @@
 //! Extended migration commands inspired by rust-anything:
-//! `worth-it`, `cases`, `drift`, `confidence` (`coverage`), `obligations`, `log`, `selftest`.
+//! `worth-it`, `profile`, `cases`, `drift`, `confidence` (`coverage`),
+//! `obligations`, `log`, `selftest`.
 
 use crate::analyze::analyze_repo;
 use crate::audit::load_events;
 use crate::blood::{
-    UnitManifest, balanced_delimiters, find_compiler, load_unit, source_has_unsafe, unit_dir,
+    UnitManifest, UnitPaths, balanced_delimiters, find_compiler, load_unit, source_has_unsafe,
+    unit_dir,
 };
-use crate::cases::load_cases;
-use crate::cli::Options;
+use crate::cases::{Case, load_cases, write_cases};
+use crate::cli::{Options, VERSION};
+use crate::diagnostics::{classify_mismatch, find_hardcoded_outputs};
 use crate::json::Json;
 use crate::process::run_shell;
-use std::collections::BTreeSet;
+use crate::profile::try_profile;
+use crate::provenance::{
+    IntegrityStatus, cases_digest, check_integrity, gate_receipt_status, write_recording_meta,
+};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -29,6 +36,98 @@ fn median_ms(samples: &mut [f64]) -> f64 {
     } else {
         samples[mid]
     }
+}
+
+/// Profile a Node.js or Python workload and display the hottest functions plus
+/// the Amdahl ceiling implied by measured runtime share.
+pub fn cmd_profile(opts: &Options, raw_path: &str) -> Result<String, String> {
+    let target_path = if Path::new(raw_path).is_absolute() {
+        PathBuf::from(raw_path)
+    } else {
+        opts.cwd.join(raw_path)
+    };
+    if !target_path.exists() {
+        return Err(format!("path does not exist: {}", target_path.display()));
+    }
+    let cmd = opts
+        .cmd
+        .as_deref()
+        .ok_or_else(|| "usage: blood-anything profile [path] --cmd '<workload>'".to_string())?;
+    let report = try_profile(cmd, &opts.cwd)?.ok_or_else(|| {
+        "profile supports direct `node <script>` and `python[3] <script>` workloads".to_string()
+    })?;
+    let ceiling = report.ceiling();
+    if opts.json {
+        let mut entries = vec![
+            ("schema", Json::Int(1)),
+            ("runtime", Json::string(report.runtime)),
+            ("profiler", Json::string(report.profiler)),
+            ("workload_cmd", Json::string(cmd)),
+            ("total_ms", Json::Float(report.total_ms)),
+        ];
+        if let Some((factor, best)) = ceiling {
+            entries.push(("ceiling", Json::Float(factor)));
+            entries.push((
+                "hottest",
+                Json::object(vec![
+                    ("name", Json::string(&best.name)),
+                    ("file", Json::string(&best.file)),
+                    ("line", Json::Int(i64::try_from(best.line).unwrap_or(0))),
+                    ("inclusive_ms", Json::Float(best.inclusive_ms)),
+                    ("self_ms", Json::Float(best.self_ms)),
+                    ("share", Json::Float(best.share)),
+                ]),
+            ));
+        } else {
+            entries.push(("ceiling", Json::Float(1.0)));
+            entries.push(("hottest", Json::Null));
+        }
+        let functions = Json::Array(
+            report
+                .functions
+                .iter()
+                .map(|function| {
+                    Json::object(vec![
+                        ("name", Json::string(&function.name)),
+                        ("file", Json::string(&function.file)),
+                        ("line", Json::Int(i64::try_from(function.line).unwrap_or(0))),
+                        ("self_ms", Json::Float(function.self_ms)),
+                        ("inclusive_ms", Json::Float(function.inclusive_ms)),
+                        ("share", Json::Float(function.share)),
+                    ])
+                })
+                .collect(),
+        );
+        entries.push(("functions", functions));
+        return Ok(Json::object(entries).to_compact_string());
+    }
+    let mut out = format!(
+        "profile `{cmd}`: {} via {} (total {:.2} ms)\n",
+        report.runtime, report.profiler, report.total_ms
+    );
+    if let Some((factor, best)) = ceiling {
+        out.push_str(&format!(
+            "Amdahl ceiling from hottest named function: {factor:.2}x ({} at {}:{}, {:.1}% inclusive)\n",
+            best.name,
+            best.file,
+            best.line,
+            best.share * 100.0
+        ));
+    } else {
+        out.push_str("Amdahl ceiling: no named hot function measured\n");
+    }
+    out.push_str("Hottest functions:\n");
+    for function in report.functions.iter().take(10) {
+        out.push_str(&format!(
+            "  {:>6.1}% inclusive  {:>7.2} ms  {}  ({}:{})\n",
+            function.share * 100.0,
+            function.inclusive_ms,
+            function.name,
+            function.file,
+            function.line
+        ));
+    }
+    Ok(out)
 }
 
 /// Measure a real workload and report whether porting to Blood looks worth investigating.
@@ -62,14 +161,28 @@ pub fn cmd_worth_it(opts: &Options, raw_path: &str) -> Result<String, String> {
     let min = samples_ms.first().copied().unwrap_or(0.0);
     let max = samples_ms.last().copied().unwrap_or(0.0);
 
-    // Conservative startup/runtime ceiling model: Blood compiles to native code with
-    // no VM warmup. Small sub-10ms runs are usually dominated by OS spawn overhead.
-    let estimated_ceiling = if median < 5.0 {
+    // Prefer a measured runtime profile (V8 CPU profile / Python cProfile) when
+    // the workload is a plain Node.js or Python invocation; otherwise fall back
+    // to a conservative startup/runtime heuristic.
+    let (profile_report, profile_error) = match try_profile(cmd, &opts.cwd) {
+        Ok(Some(report)) => (Some(report), None),
+        Ok(None) => (None, None),
+        Err(err) => (None, Some(err)),
+    };
+    let measured = profile_report
+        .as_ref()
+        .and_then(crate::profile::ProfileReport::ceiling);
+    let heuristic_ceiling = if median < 5.0 {
         1.05
     } else if analysis.plan.iter().any(|c| c.effects.contains(&"Pure")) {
         (median / (median * 0.15).max(5.0)).clamp(1.0, 20.0)
     } else {
         (median / (median * 0.40).max(8.0)).clamp(1.0, 8.0)
+    };
+    let (estimated_ceiling, ceiling_basis, hottest) = if let Some((factor, hot)) = measured {
+        (factor, "measured-profile", Some(hot.clone()))
+    } else {
+        (heuristic_ceiling, "heuristic", None)
     };
     let worth = estimated_ceiling >= target_speedup && exit_code == 0;
     let verdict = if exit_code != 0 {
@@ -82,24 +195,19 @@ pub fn cmd_worth_it(opts: &Options, raw_path: &str) -> Result<String, String> {
 
     let best = analysis.plan.first();
     if opts.json {
-        return Ok(Json::object(vec![
-            ("schema", Json::Int(1)),
+        let mut entries = vec![
+            ("schema", Json::Int(2)),
             ("verdict", Json::string(verdict)),
             ("worth_it", Json::Bool(worth)),
             ("workload_cmd", Json::string(cmd)),
             ("exit_code", Json::Int(i64::from(exit_code))),
             ("runs", Json::Int(i64::try_from(runs).unwrap_or(0))),
-            ("median_ms", Json::string(format!("{median:.2}"))),
-            ("min_ms", Json::string(format!("{min:.2}"))),
-            ("max_ms", Json::string(format!("{max:.2}"))),
-            (
-                "target_speedup",
-                Json::string(format!("{target_speedup:.2}")),
-            ),
-            (
-                "estimated_ceiling",
-                Json::string(format!("{estimated_ceiling:.2}")),
-            ),
+            ("median_ms", Json::Float(median)),
+            ("min_ms", Json::Float(min)),
+            ("max_ms", Json::Float(max)),
+            ("target_speedup", Json::Float(target_speedup)),
+            ("estimated_ceiling", Json::Float(estimated_ceiling)),
+            ("ceiling_basis", Json::string(ceiling_basis)),
             (
                 "best_candidate",
                 best.map_or(Json::Null, |c| {
@@ -114,8 +222,27 @@ pub fn cmd_worth_it(opts: &Options, raw_path: &str) -> Result<String, String> {
                     ])
                 }),
             ),
-        ])
-        .to_compact_string());
+        ];
+        if let Some(hot) = &hottest {
+            entries.push((
+                "hottest_function",
+                Json::object(vec![
+                    ("name", Json::string(&hot.name)),
+                    ("file", Json::string(&hot.file)),
+                    ("line", Json::Int(i64::try_from(hot.line).unwrap_or(0))),
+                    ("share", Json::Float(hot.share)),
+                    ("inclusive_ms", Json::Float(hot.inclusive_ms)),
+                ]),
+            ));
+        }
+        if let Some(profile) = &profile_report {
+            entries.push(("profiler", Json::string(profile.profiler)));
+            entries.push(("profile_total_ms", Json::Float(profile.total_ms)));
+        }
+        if let Some(err) = &profile_error {
+            entries.push(("profile_error", Json::string(err)));
+        }
+        return Ok(Json::object(entries).to_compact_string());
     }
 
     let mut out = format!("# Is Blood worth it? {verdict}\n\n");
@@ -123,9 +250,23 @@ pub fn cmd_worth_it(opts: &Options, raw_path: &str) -> Result<String, String> {
         "Workload `{cmd}` ran {runs}x (median {median:.2} ms, min {min:.2} ms, max {max:.2} ms, exit {exit_code}).\n"
     ));
     out.push_str(&format!(
-        "Conservative ceiling estimate: {estimated_ceiling:.2}x (target: {target_speedup:.2}x).\n"
+        "Ceiling estimate: {estimated_ceiling:.2}x (basis: {ceiling_basis}; target: {target_speedup:.2}x).\n"
     ));
-    out.push_str("Note: this is a heuristic ceiling, not a benchmark guarantee. Porting a pure hot path lands below the ceiling.\n");
+    if let Some(hot) = &hottest {
+        out.push_str(&format!(
+            "Measured hot function: {} at {}:{} ({:.1}% inclusive, {:.2} ms).\n",
+            hot.name,
+            hot.file,
+            hot.line,
+            hot.share * 100.0,
+            hot.inclusive_ms
+        ));
+    } else {
+        out.push_str("Note: this is a heuristic ceiling, not a benchmark guarantee. Porting a pure hot path lands below the ceiling.\n");
+        if let Some(err) = &profile_error {
+            out.push_str(&format!("Profiler error (fell back to heuristic): {err}\n"));
+        }
+    }
     if let Some(c) = best {
         out.push_str(&format!(
             "\n- Best first candidate: {} ({}, {} lines, effects: {})\n",
@@ -143,7 +284,7 @@ pub fn cmd_worth_it(opts: &Options, raw_path: &str) -> Result<String, String> {
     Ok(out)
 }
 
-/// Inspect recorded cases for a unit (`--stats`, `--minimize`, `--json`).
+/// Inspect recorded cases for a unit (`--stats`, `--minimize [--write]`, `--json`).
 pub fn cmd_cases(opts: &Options, raw_unit: &str) -> Result<String, String> {
     let (paths, manifest) = load_unit(&opts.cwd, raw_unit)?;
     let cases = if paths.cases.exists() {
@@ -166,27 +307,93 @@ pub fn cmd_cases(opts: &Options, raw_unit: &str) -> Result<String, String> {
         .filter(|c| !c.input.is_empty() && c.input.trim().is_empty())
         .count();
     let with_args = cases.iter().filter(|c| !c.args.is_empty()).count();
+    let distinct_inputs: BTreeSet<(String, Vec<String>)> = cases
+        .iter()
+        .map(|case| (case.input.clone(), case.args.clone()))
+        .collect();
     let max_input_len = cases.iter().map(|c| c.input.len()).max().unwrap_or(0);
     let max_output_len = cases
         .iter()
         .filter_map(|c| c.expected.as_ref().map(String::len))
         .max()
         .unwrap_or(0);
+    let total_input_bytes: usize = cases.iter().map(|c| c.input.len()).sum();
+    let mut sources: BTreeMap<String, usize> = BTreeMap::new();
+    for case in &cases {
+        let label = case.source.clone().unwrap_or_else(|| "manual".to_string());
+        *sources.entry(label).or_insert(0) += 1;
+    }
 
-    let mut seen_inputs: BTreeSet<(String, Vec<String>)> = BTreeSet::new();
+    // Collapse only true duplicates: identical (input, args) AND identical
+    // expected output/exit code. Conflicting outputs for the same input are a
+    // nondeterminism signal and are kept visible instead of silently dropped.
+    type InputKey = (String, Vec<String>);
+    type Expectation = (Option<String>, Option<i32>);
+    let mut seen_inputs: BTreeMap<InputKey, Expectation> = BTreeMap::new();
     let mut redundant_ids = Vec::new();
+    let mut conflicting_ids = Vec::new();
+    let mut deduped: Vec<Case> = Vec::with_capacity(cases.len());
     for case in &cases {
         let key = (case.input.clone(), case.args.clone());
-        if !seen_inputs.insert(key) {
-            redundant_ids.push(case.id.clone());
+        match seen_inputs.get(&key) {
+            None => {
+                seen_inputs.insert(key, (case.expected.clone(), case.exit_code));
+                deduped.push(case.clone());
+            }
+            Some((expected, exit)) if *expected == case.expected && *exit == case.exit_code => {
+                redundant_ids.push(case.id.clone());
+            }
+            Some(_) => {
+                conflicting_ids.push(case.id.clone());
+                deduped.push(case.clone());
+            }
         }
     }
 
+    let mut wrote = false;
+    let mut provenance_updated = false;
+    if opts.write && !redundant_ids.is_empty() {
+        let integrity_was_ok = check_integrity(&opts.cwd, &paths, &manifest, &cases).ok();
+        write_cases(&paths.cases, &deduped)?;
+        wrote = true;
+        if integrity_was_ok {
+            write_recording_meta(&opts.cwd, &paths, &manifest, &deduped, VERSION)?;
+            provenance_updated = true;
+        }
+        let _ = crate::audit::append_event(
+            &opts.cwd,
+            "cases",
+            Some(&manifest.unit),
+            "ok",
+            &format!(
+                "minimized {} -> {} cases ({} removed, provenance_updated={provenance_updated})",
+                total,
+                deduped.len(),
+                redundant_ids.len()
+            ),
+        );
+    }
+
     if opts.json {
+        let source_map = Json::Object(
+            sources
+                .iter()
+                .map(|(name, count)| {
+                    (
+                        name.clone(),
+                        Json::Int(i64::try_from(*count).unwrap_or(i64::MAX)),
+                    )
+                })
+                .collect(),
+        );
         return Ok(Json::object(vec![
-            ("schema", Json::Int(1)),
+            ("schema", Json::Int(2)),
             ("unit", Json::string(&manifest.unit)),
             ("total", Json::Int(i64::try_from(total).unwrap_or(0))),
+            (
+                "distinct_inputs",
+                Json::Int(i64::try_from(distinct_inputs.len()).unwrap_or(0)),
+            ),
             (
                 "nonzero_exit",
                 Json::Int(i64::try_from(nonzero).unwrap_or(0)),
@@ -216,6 +423,10 @@ pub fn cmd_cases(opts: &Options, raw_unit: &str) -> Result<String, String> {
                 Json::Int(i64::try_from(with_args).unwrap_or(0)),
             ),
             (
+                "total_input_bytes",
+                Json::Int(i64::try_from(total_input_bytes).unwrap_or(0)),
+            ),
+            (
                 "max_input_bytes",
                 Json::Int(i64::try_from(max_input_len).unwrap_or(0)),
             ),
@@ -223,15 +434,32 @@ pub fn cmd_cases(opts: &Options, raw_unit: &str) -> Result<String, String> {
                 "max_output_bytes",
                 Json::Int(i64::try_from(max_output_len).unwrap_or(0)),
             ),
+            ("sources", source_map),
             (
                 "duplicate_input_ids",
                 Json::Array(redundant_ids.iter().map(Json::string).collect()),
             ),
+            (
+                "duplicates_removed",
+                Json::Int(i64::try_from(redundant_ids.len()).unwrap_or(0)),
+            ),
+            (
+                "conflicting_input_ids",
+                Json::Array(conflicting_ids.iter().map(Json::string).collect()),
+            ),
+            (
+                "remaining",
+                Json::Int(i64::try_from(deduped.len()).unwrap_or(0)),
+            ),
+            ("written", Json::Bool(wrote)),
+            ("provenance_updated", Json::Bool(provenance_updated)),
+            ("cases_sha256", Json::string(cases_digest(&deduped))),
         ])
         .to_compact_string());
     }
 
     let mut out = format!("cases for '{}': {total} total\n", manifest.unit);
+    out.push_str(&format!("  distinct inputs : {}\n", distinct_inputs.len()));
     out.push_str(&format!("  non-zero exit   : {nonzero}\n"));
     out.push_str(&format!("  missing expected: {missing_expected}\n"));
     if opts.stats {
@@ -243,6 +471,20 @@ pub fn cmd_cases(opts: &Options, raw_unit: &str) -> Result<String, String> {
         out.push_str(&format!("  with CLI args   : {with_args}\n"));
         out.push_str(&format!("  max input bytes : {max_input_len}\n"));
         out.push_str(&format!("  max output bytes: {max_output_len}\n"));
+        out.push_str(&format!(
+            "  total input bytes: {total_input_bytes} (avg {:.1})\n",
+            if total == 0 {
+                0.0
+            } else {
+                f64_from_usize(total_input_bytes) / f64_from_usize(total)
+            }
+        ));
+        let source_summary = sources
+            .iter()
+            .map(|(name, count)| format!("{name}={count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("  sources         : {source_summary}\n"));
     }
     if opts.minimize {
         if redundant_ids.is_empty() {
@@ -254,8 +496,32 @@ pub fn cmd_cases(opts: &Options, raw_unit: &str) -> Result<String, String> {
                 redundant_ids.join(", ")
             ));
         }
+        if !conflicting_ids.is_empty() {
+            out.push_str(&format!(
+                "minimize: {} case(s) reuse an input with a different expected result and were kept: {}\n",
+                conflicting_ids.len(),
+                conflicting_ids.join(", ")
+            ));
+        }
+        if wrote {
+            out.push_str(&format!(
+                "minimize: wrote {} cases to {} ({total} -> {})\n",
+                deduped.len(),
+                paths.cases.display(),
+                deduped.len()
+            ));
+            if provenance_updated {
+                out.push_str(
+                    "minimize: updated recorded-from.json for the deduplicated case set\n",
+                );
+            }
+        }
     }
     Ok(out)
+}
+
+fn f64_from_usize(value: usize) -> f64 {
+    f64::from(u32::try_from(value).unwrap_or(u32::MAX))
 }
 
 /// Re-run the original command on every recorded case and report any drift.
@@ -275,6 +541,14 @@ pub fn cmd_drift(opts: &Options, raw_unit: &str) -> Result<(bool, String), Strin
     if cases.is_empty() {
         return Err(format!("unit '{}' has no recorded cases", manifest.unit));
     }
+    let integrity = check_integrity(&opts.cwd, &paths, &manifest, &cases);
+    let recording_status = integrity.status.as_str().to_string();
+    let tampered = !integrity.ok()
+        && matches!(
+            integrity.status,
+            crate::provenance::IntegrityStatus::Tampered
+                | crate::provenance::IntegrityStatus::Invalid
+        );
 
     let mut drifted = Vec::new();
     for case in &cases {
@@ -295,13 +569,17 @@ pub fn cmd_drift(opts: &Options, raw_unit: &str) -> Result<(bool, String), Strin
         }
     }
 
-    let ok = drifted.is_empty();
+    let ok = drifted.is_empty() && !tampered;
     let _ = crate::audit::append_event(
         &opts.cwd,
         "drift",
         Some(&manifest.unit),
         if ok { "pass" } else { "fail" },
-        &format!("{}/{} stable", cases.len() - drifted.len(), cases.len()),
+        &format!(
+            "{}/{} stable (recording {recording_status})",
+            cases.len() - drifted.len(),
+            cases.len()
+        ),
     );
 
     if opts.json {
@@ -320,7 +598,7 @@ pub fn cmd_drift(opts: &Options, raw_unit: &str) -> Result<(bool, String), Strin
         return Ok((
             ok,
             Json::object(vec![
-                ("schema", Json::Int(1)),
+                ("schema", Json::Int(2)),
                 ("unit", Json::string(&manifest.unit)),
                 (
                     "checked",
@@ -330,6 +608,8 @@ pub fn cmd_drift(opts: &Options, raw_unit: &str) -> Result<(bool, String), Strin
                     "drifted_count",
                     Json::Int(i64::try_from(drifted.len()).unwrap_or(0)),
                 ),
+                ("recording_status", Json::string(&recording_status)),
+                ("recording_detail", Json::string(&integrity.detail)),
                 ("passed", Json::Bool(ok)),
                 ("drifted", Json::Array(items)),
             ])
@@ -338,15 +618,19 @@ pub fn cmd_drift(opts: &Options, raw_unit: &str) -> Result<(bool, String), Strin
     }
 
     if ok {
-        return Ok((
-            true,
-            format!(
-                "drift '{}': OK ({}/{} recorded cases unchanged)",
-                manifest.unit,
-                cases.len(),
-                cases.len()
-            ),
-        ));
+        let mut out = format!(
+            "drift '{}': OK ({}/{} recorded cases unchanged, recording {recording_status})",
+            manifest.unit,
+            cases.len(),
+            cases.len()
+        );
+        if !integrity.ok() {
+            out.push_str(&format!(
+                "\n  warning: {recording_status}: {}",
+                integrity.detail
+            ));
+        }
+        return Ok((true, out));
     }
 
     let mut out = format!(
@@ -355,6 +639,12 @@ pub fn cmd_drift(opts: &Options, raw_unit: &str) -> Result<(bool, String), Strin
         drifted.len(),
         cases.len()
     );
+    if tampered {
+        out.push_str(&format!(
+            "  recording {recording_status}: {}\n",
+            integrity.detail
+        ));
+    }
     for (id, old, new, old_c, new_c) in drifted {
         out.push_str(&format!(
             "  - {id}: exit {old_c}->{new_c}, stdout {old:?} -> {new:?}\n"
@@ -386,34 +676,65 @@ pub fn cmd_confidence(opts: &Options, raw_unit: &str) -> Result<String, String> 
     let has_binary = paths.binary.exists();
     let has_report = paths.dir.join("REPORT.md").exists();
     let compiler_found = find_compiler().is_some();
+    let integrity = check_integrity(&opts.cwd, &paths, &manifest, &cases);
+    let recording_ok = integrity.ok();
+    let source = fs::read_to_string(&paths.source).unwrap_or_default();
+    let expected_outputs: Vec<String> = cases
+        .iter()
+        .filter_map(|case| case.expected.clone())
+        .collect();
+    let hardcoded = find_hardcoded_outputs(&source, &expected_outputs);
+    let literals_clean = !hardcoded.offending();
+    let (receipt_status, receipt) = gate_receipt_status(&paths, &cases, VERSION);
+    let gate_current = receipt_status == "current" && receipt.as_ref().is_some_and(|r| r.passed);
 
     let mut missing = Vec::new();
     if cases.is_empty() {
-        missing.push("no recorded cases yet");
+        missing.push("no recorded cases yet".to_string());
     }
     if !has_empty {
-        missing.push("empty input edge case");
+        missing.push("empty input edge case".to_string());
     }
     if !has_unicode {
-        missing.push("non-ASCII / unicode input");
+        missing.push("non-ASCII / unicode input".to_string());
     }
     if !has_multiline {
-        missing.push("multiline input");
+        missing.push("multiline input".to_string());
     }
     if !has_whitespace {
-        missing.push("whitespace-only input");
+        missing.push("whitespace-only input".to_string());
     }
     if !has_error {
-        missing.push("error / non-zero exit path");
+        missing.push("error / non-zero exit path".to_string());
     }
     if !has_large {
-        missing.push("large input (>= 1 KiB)");
+        missing.push("large input (>= 1 KiB)".to_string());
     }
     if !has_original_cmd {
-        missing.push("recorded original_cmd (disables shadow/fuzz/drift)");
+        missing.push("recorded original_cmd (disables shadow/fuzz/drift)".to_string());
     }
     if !compiler_found {
-        missing.push("Blood compiler not installed in PATH");
+        missing.push("Blood compiler not installed in PATH".to_string());
+    }
+    if !recording_ok {
+        missing.push(format!(
+            "recording {} ({})",
+            integrity.status.as_str(),
+            integrity.detail
+        ));
+    }
+    if !literals_clean {
+        missing.push(format!("port source: {}", hardcoded.detail()));
+    }
+    if !gate_current {
+        if receipt_status == "current" {
+            missing.push("last gate run failed".to_string());
+        } else {
+            missing.push(format!(
+                "current passing gate receipt ({receipt_status}; run `blood-anything gate {}`)",
+                manifest.unit
+            ));
+        }
     }
 
     let signals = [
@@ -427,13 +748,27 @@ pub fn cmd_confidence(opts: &Options, raw_unit: &str) -> Result<String, String> 
         has_original_cmd,
         has_binary,
         has_report,
+        recording_ok,
+        literals_clean,
+        gate_current,
     ];
-    let score = signals.iter().filter(|s| **s).count() * 10;
+    let passed_signals = signals.iter().filter(|signal| **signal).count();
+    let score = (passed_signals * 100) / signals.len();
+    let level = if score >= 85 {
+        "high"
+    } else if score >= 60 {
+        "medium"
+    } else if score >= 30 {
+        "low"
+    } else {
+        "none"
+    };
 
     if opts.json {
         return Ok(Json::object(vec![
-            ("schema", Json::Int(1)),
+            ("schema", Json::Int(2)),
             ("unit", Json::string(&manifest.unit)),
+            ("level", Json::string(level)),
             ("score", Json::Int(i64::try_from(score).unwrap_or(0))),
             ("cases", Json::Int(i64::try_from(cases.len()).unwrap_or(0))),
             ("has_empty", Json::Bool(has_empty)),
@@ -445,16 +780,20 @@ pub fn cmd_confidence(opts: &Options, raw_unit: &str) -> Result<String, String> 
             ("has_original_cmd", Json::Bool(has_original_cmd)),
             ("has_binary", Json::Bool(has_binary)),
             ("has_report", Json::Bool(has_report)),
+            ("recording_status", Json::string(integrity.status.as_str())),
+            ("literals_clean", Json::Bool(literals_clean)),
+            ("gate_receipt_status", Json::string(receipt_status)),
+            ("gate_passed", Json::Bool(gate_current)),
             (
                 "not_covered",
-                Json::Array(missing.iter().copied().map(Json::string).collect()),
+                Json::Array(missing.iter().map(Json::string).collect()),
             ),
         ])
         .to_compact_string());
     }
 
     let mut out = format!(
-        "confidence '{}': {score}/100 ({} cases)\n",
+        "confidence '{}': {score}/100 [{level}] ({} cases)\n",
         manifest.unit,
         cases.len()
     );
@@ -466,6 +805,17 @@ pub fn cmd_confidence(opts: &Options, raw_unit: &str) -> Result<String, String> 
     out.push_str(&format!("  large (>=1KB) : {}\n", yn(has_large)));
     out.push_str(&format!("  original_cmd  : {}\n", yn(has_original_cmd)));
     out.push_str(&format!("  built binary  : {}\n", yn(has_binary)));
+    out.push_str(&format!(
+        "  recording     : {} ({})\n",
+        integrity.status.as_str(),
+        integrity.detail
+    ));
+    out.push_str(&format!("  literals clean: {}\n", yn(literals_clean)));
+    out.push_str(&format!(
+        "  gate receipt  : {} (passed: {})\n",
+        receipt_status,
+        yn(gate_current)
+    ));
     if !missing.is_empty() {
         out.push_str("\nWhat these checks did NOT cover:\n");
         for item in missing {
@@ -488,7 +838,7 @@ pub fn cmd_obligations(opts: &Options) -> Result<(bool, String), String> {
             return Ok((
                 !opts.check,
                 Json::object(vec![
-                    ("schema", Json::Int(1)),
+                    ("schema", Json::Int(2)),
                     ("units", Json::Array(Vec::new())),
                     ("blockers", Json::Int(0)),
                     ("ready", Json::Bool(!opts.check)),
@@ -517,8 +867,8 @@ pub fn cmd_obligations(opts: &Options) -> Result<(bool, String), String> {
     let mut unit_rows = Vec::new();
     for (dir, manifest) in &units {
         let mut blockers = Vec::new();
-        let src_path = dir.join(&manifest.source);
-        match fs::read_to_string(&src_path) {
+        let paths = UnitPaths::new(&opts.cwd, &manifest.unit, manifest);
+        let source = match fs::read_to_string(dir.join(&manifest.source)) {
             Ok(src) => {
                 if source_has_unsafe(&src).is_some() {
                     blockers.push("source contains `unsafe`".to_string());
@@ -526,13 +876,51 @@ pub fn cmd_obligations(opts: &Options) -> Result<(bool, String), String> {
                 if !balanced_delimiters(&src) {
                     blockers.push("source has unbalanced delimiters".to_string());
                 }
+                Some(src)
             }
-            Err(_) => blockers.push("source file missing".to_string()),
-        }
-        let cases_path = dir.join(&manifest.cases);
-        match load_cases(&cases_path) {
-            Ok(cases) if !cases.is_empty() => {}
-            _ => blockers.push("no recorded cases".to_string()),
+            Err(_) => {
+                blockers.push("source file missing".to_string());
+                None
+            }
+        };
+        let cases = match load_cases(&dir.join(&manifest.cases)) {
+            Ok(cases) if !cases.is_empty() => Some(cases),
+            _ => {
+                blockers.push("no recorded cases".to_string());
+                None
+            }
+        };
+        if let Some(cases) = &cases {
+            let integrity = check_integrity(&opts.cwd, &paths, manifest, cases);
+            if !integrity.ok() {
+                blockers.push(format!(
+                    "recording {} ({})",
+                    integrity.status.as_str(),
+                    integrity.detail
+                ));
+            }
+            if let Some(src) = &source {
+                let expected_outputs: Vec<String> = cases
+                    .iter()
+                    .filter_map(|case| case.expected.clone())
+                    .collect();
+                let hardcoded = find_hardcoded_outputs(src, &expected_outputs);
+                if hardcoded.offending() {
+                    blockers.push(format!(
+                        "source embeds recorded outputs: {}",
+                        hardcoded.detail()
+                    ));
+                }
+            }
+            let (receipt_status, receipt) = gate_receipt_status(&paths, cases, VERSION);
+            if receipt_status != "current" {
+                blockers.push(format!(
+                    "gate receipt {receipt_status} (run `blood-anything gate {}`)",
+                    manifest.unit
+                ));
+            } else if receipt.as_ref().is_some_and(|r| !r.passed) {
+                blockers.push("last gate run failed".to_string());
+            }
         }
         if manifest.original_cmd.is_none() {
             blockers.push("no original_cmd recorded".to_string());
@@ -565,7 +953,7 @@ pub fn cmd_obligations(opts: &Options) -> Result<(bool, String), String> {
         return Ok((
             ok,
             Json::object(vec![
-                ("schema", Json::Int(1)),
+                ("schema", Json::Int(2)),
                 ("units", Json::Array(json_units)),
                 (
                     "blockers",
@@ -664,8 +1052,35 @@ pub fn cmd_selftest(opts: &Options) -> Result<(bool, String), String> {
         clean_ok,
         "safe port passes static checks",
     ));
+    // 4. Hardcoded recorded outputs must be rejected unless excused.
+    let hardcoded_src = "namespace demo\npub fn port_demo(x: str) -> str {\n  if x == \"alice\" { \"hello, alice\" } else if x == \"bob\" { \"hello, bob\" } else { \"hello, carol\" }\n}\n";
+    let expected_outputs: Vec<String> = vec![
+        "hello, alice".to_string(),
+        "hello, bob".to_string(),
+        "hello, carol".to_string(),
+    ];
+    let hardcoded_caught = find_hardcoded_outputs(hardcoded_src, &expected_outputs).offending();
+    results.push((
+        "hardcoded-output-table",
+        hardcoded_caught,
+        "literal scan catches copied recorded answers",
+    ));
 
-    // 4. `cases` duplicate detection & `drift` detection against a changing oracle.
+    // 5. Diff classification groups equivalent mismatches and locates the first diff.
+    let mismatch_a = classify_mismatch("hello", "hallo", 0, 0);
+    let mismatch_b = classify_mismatch("world", "warld", 0, 0);
+    let diff_caught = mismatch_a.id == mismatch_b.id
+        && mismatch_a
+            .first_diff
+            .as_ref()
+            .is_some_and(|diff| diff.line == 1 && diff.column == 2);
+    results.push((
+        "diff-groups-and-locates",
+        diff_caught,
+        "mismatches share a stable group id and report line/column",
+    ));
+
+    // Existing: `cases` duplicate detection & `drift` detection against a changing oracle.
     let scratch_opts = Options {
         cwd: scratch.clone(),
         ..Options::default()
@@ -698,7 +1113,104 @@ pub fn cmd_selftest(opts: &Options) -> Result<(bool, String), String> {
         "drift fails when original output differs from recording",
     ));
 
-    // 5. `obligations --check` must refuse incomplete unit.
+    // 6. Recording provenance must catch tampered cases and stale source.
+    let (prov_ok, tamper_caught, stale_caught) = (|| -> (bool, bool, bool) {
+        let source_file = scratch.join("prov-original.txt");
+        if crate::workflow::cmd_bridge(&scratch_opts, "prov").is_err()
+            || fs::write(&source_file, "one").is_err()
+        {
+            return (false, false, false);
+        }
+        let dir = unit_dir(&scratch, "prov");
+        let Ok(manifest) = UnitManifest::load(&dir) else {
+            return (false, false, false);
+        };
+        let paths = UnitPaths::new(&scratch, "prov", &manifest);
+        let cases = vec![Case {
+            id: "p1".to_string(),
+            input: "hello".to_string(),
+            args: Vec::new(),
+            expected: Some("hello".to_string()),
+            exit_code: Some(0),
+            source: None,
+        }];
+        if write_cases(&paths.cases, &cases).is_err()
+            || write_recording_meta(&scratch, &paths, &manifest, &cases, VERSION).is_err()
+        {
+            return (false, false, false);
+        }
+        let ok = check_integrity(&scratch, &paths, &manifest, &cases).ok();
+        let mut edited = cases.clone();
+        edited[0].expected = Some("changed".to_string());
+        let tampered = check_integrity(&scratch, &paths, &manifest, &edited).status
+            == IntegrityStatus::Tampered;
+        let stale = fs::write(&source_file, "two").is_ok()
+            && check_integrity(&scratch, &paths, &manifest, &cases).status
+                == IntegrityStatus::Stale;
+        (ok, tampered, stale)
+    })();
+    results.push((
+        "recording-integrity-ok",
+        prov_ok,
+        "valid recording metadata verifies cleanly",
+    ));
+    results.push((
+        "recording-tamper-caught",
+        tamper_caught,
+        "edited cases are rejected as tampered",
+    ));
+    results.push((
+        "recording-stale-caught",
+        stale_caught,
+        "changed source tree flags the recording as stale",
+    ));
+
+    // 7. `cases --minimize --write` must remove duplicate (input, args) cases.
+    let minimize_caught = (|| -> bool {
+        if crate::workflow::cmd_bridge(&scratch_opts, "dupes").is_err() {
+            return false;
+        }
+        let dir = unit_dir(&scratch, "dupes");
+        let cases = vec![
+            Case {
+                id: "a".to_string(),
+                input: "x".to_string(),
+                args: Vec::new(),
+                expected: Some("y".to_string()),
+                exit_code: Some(0),
+                source: None,
+            },
+            Case {
+                id: "b".to_string(),
+                input: "x".to_string(),
+                args: Vec::new(),
+                expected: Some("y".to_string()),
+                exit_code: Some(0),
+                source: None,
+            },
+        ];
+        if write_cases(&dir.join("cases/cases.jsonl"), &cases).is_err() {
+            return false;
+        }
+        let minimize_opts = Options {
+            cwd: scratch.clone(),
+            minimize: true,
+            write: true,
+            ..Options::default()
+        };
+        if cmd_cases(&minimize_opts, "dupes").is_err() {
+            return false;
+        }
+        load_cases(&dir.join("cases/cases.jsonl"))
+            .is_ok_and(|loaded| loaded.len() == 1 && loaded[0].id == "a")
+    })();
+    results.push((
+        "cases-minimize-dedupes",
+        minimize_caught,
+        "cases --minimize --write removes duplicate cases",
+    ));
+
+    // 8. `obligations --check` must refuse incomplete unit.
     let ob_opts = Options {
         cwd: scratch.clone(),
         check: true,
@@ -754,4 +1266,233 @@ pub fn cmd_selftest(opts: &Options) -> Result<(bool, String), String> {
         out.push_str(&format!("  [{mark}] {name:<28} {desc}\n"));
     }
     Ok((passed, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("blood-anything-extras-{prefix}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_case(id: &str, input: &str, expected: &str) -> Case {
+        Case {
+            id: id.to_string(),
+            input: input.to_string(),
+            args: Vec::new(),
+            expected: Some(expected.to_string()),
+            exit_code: Some(0),
+            source: Some("manual".to_string()),
+        }
+    }
+
+    #[test]
+    fn selftest_catches_all_planted_failures() {
+        let (passed, text) = cmd_selftest(&Options::default()).unwrap();
+        assert!(passed, "{text}");
+        assert!(text.contains("recording-tamper-caught"));
+        assert!(text.contains("recording-stale-caught"));
+        assert!(text.contains("hardcoded-output-table"));
+        assert!(text.contains("cases-minimize-dedupes"));
+        assert!(text.contains("diff-groups-and-locates"));
+    }
+
+    #[test]
+    fn cases_minimize_write_dedupes_and_reports_sources() {
+        let dir = temp_dir("cases");
+        let base = Options::for_cwd(dir.to_str().unwrap());
+        crate::workflow::cmd_bridge(&base, "dup").unwrap();
+        let cases_path = dir.join("blood/dup/cases/cases.jsonl");
+        let cases = vec![
+            sample_case("a", "x", "y"),
+            Case {
+                source: Some("edge".to_string()),
+                ..sample_case("b", "x", "y")
+            },
+        ];
+        write_cases(&cases_path, &cases).unwrap();
+
+        let opts = Options {
+            cwd: dir.clone(),
+            stats: true,
+            minimize: true,
+            write: true,
+            json: true,
+            ..Options::default()
+        };
+        let out = cmd_cases(&opts, "dup").unwrap();
+        let parsed = json::parse(&out).unwrap();
+        assert_eq!(parsed.get_bool("written"), Some(true));
+        assert_eq!(parsed.get_i64("duplicates_removed"), Some(1));
+        assert_eq!(parsed.get_i64("remaining"), Some(1));
+        assert_eq!(parsed.get_i64("distinct_inputs"), Some(1));
+        assert_eq!(parsed.get_str("cases_sha256").map(str::len), Some(64));
+        let loaded = load_cases(&cases_path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "a");
+
+        let human_opts = Options {
+            cwd: dir.clone(),
+            stats: true,
+            minimize: true,
+            ..Options::default()
+        };
+        let human = cmd_cases(&human_opts, "dup").unwrap();
+        assert!(human.contains("distinct inputs : 1"));
+        assert!(human.contains("sources"));
+        assert!(human.contains("minimize: no duplicate"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cases_minimize_keeps_conflicting_outputs_and_preserves_valid_provenance() {
+        let dir = temp_dir("conflict");
+        let base = Options::for_cwd(dir.to_str().unwrap());
+        crate::workflow::cmd_bridge(&base, "conf").unwrap();
+        let cases_path = dir.join("blood/conf/cases/cases.jsonl");
+        let cases = vec![
+            sample_case("a", "x", "first"),
+            sample_case("b", "x", "second"),
+            sample_case("c", "y", "same"),
+            sample_case("d", "y", "same"),
+        ];
+        write_cases(&cases_path, &cases).unwrap();
+        let (paths, manifest) = load_unit(&dir, "conf").unwrap();
+        write_recording_meta(&dir, &paths, &manifest, &cases, VERSION).unwrap();
+
+        let opts = Options {
+            cwd: dir.clone(),
+            minimize: true,
+            write: true,
+            json: true,
+            ..Options::default()
+        };
+        let out = cmd_cases(&opts, "conf").unwrap();
+        let parsed = json::parse(&out).unwrap();
+        assert_eq!(parsed.get_bool("written"), Some(true));
+        assert_eq!(parsed.get_bool("provenance_updated"), Some(true));
+        assert_eq!(parsed.get_i64("duplicates_removed"), Some(1));
+        assert_eq!(parsed.get_i64("remaining"), Some(3));
+        let conflicts = parsed
+            .get("conflicting_input_ids")
+            .and_then(Json::as_array)
+            .map(<[Json]>::to_vec)
+            .unwrap_or_default();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].as_str(), Some("b"));
+        let loaded = load_cases(&cases_path).unwrap();
+        assert_eq!(loaded.len(), 3);
+        let integrity = check_integrity(&dir, &paths, &manifest, &loaded);
+        assert_eq!(integrity.status, IntegrityStatus::Ok);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confidence_and_obligations_flag_literals_and_stale_gate_receipt() {
+        let dir = temp_dir("conf");
+        let base = Options::for_cwd(dir.to_str().unwrap());
+        crate::workflow::cmd_bridge(&base, "conf").unwrap();
+        let (paths, manifest) = load_unit(&dir, "conf").unwrap();
+        fs::write(dir.join("original-source.txt"), "oracle\n").unwrap();
+        let cases = vec![
+            sample_case("a", "alice", "hello, alice"),
+            sample_case("b", "bob", "hello, bob"),
+            sample_case("c", "carol", "hello, carol"),
+        ];
+        write_cases(&paths.cases, &cases).unwrap();
+        write_recording_meta(&dir, &paths, &manifest, &cases, VERSION).unwrap();
+        fs::write(
+            &paths.source,
+            "namespace conf\npub fn port_conf(input: str) -> str {\n    if input == \"alice\" { \"hello, alice\" } else if input == \"bob\" { \"hello, bob\" } else { \"hello, carol\" }\n}\n",
+        )
+        .unwrap();
+
+        let opts = Options {
+            cwd: dir.clone(),
+            json: true,
+            ..Options::default()
+        };
+        let out = cmd_confidence(&opts, "conf").unwrap();
+        let parsed = json::parse(&out).unwrap();
+        assert_eq!(parsed.get_str("recording_status"), Some("ok"));
+        assert_eq!(parsed.get_bool("literals_clean"), Some(false));
+        assert_eq!(parsed.get_str("gate_receipt_status"), Some("absent"));
+        let not_covered: Vec<&str> = parsed
+            .get("not_covered")
+            .and_then(Json::as_array)
+            .map(|items| items.iter().filter_map(Json::as_str).collect())
+            .unwrap_or_default();
+        assert!(not_covered.iter().any(|item| item.contains("port source")));
+
+        let ob = Options {
+            cwd: dir.clone(),
+            check: true,
+            ..Options::default()
+        };
+        let (ok, text) = cmd_obligations(&ob).unwrap();
+        assert!(!ok);
+        assert!(text.contains("source embeds recorded outputs"));
+        assert!(text.contains("gate receipt absent"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_rejects_missing_or_unsupported_workload() {
+        let dir = temp_dir("profile");
+        let missing = cmd_profile(&Options::default(), dir.to_str().unwrap());
+        assert!(missing.is_err());
+        let opts = Options {
+            cwd: dir.clone(),
+            cmd: Some("cat file.txt".to_string()),
+            ..Options::default()
+        };
+        let unsupported = cmd_profile(&opts, ".").unwrap_err();
+        assert!(unsupported.contains("node"));
+        assert!(unsupported.contains("python"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profiles_node_workload_with_real_profiler() {
+        if crate::fs_util::find_in_path("node").is_none() {
+            eprintln!("skipping: node not installed");
+            return;
+        }
+        let dir = temp_dir("profile-node");
+        fs::write(
+            dir.join("bench.mjs"),
+            "function hot(n) { let s = 0; for (let i = 0; i < n; i++) s += i % 7; return s; }\nconsole.log(hot(2000000));\n",
+        )
+        .unwrap();
+        let opts = Options {
+            cwd: dir.clone(),
+            cmd: Some("node bench.mjs".to_string()),
+            json: true,
+            ..Options::default()
+        };
+        let out = cmd_profile(&opts, ".").unwrap();
+        let parsed = json::parse(&out).unwrap();
+        assert_eq!(parsed.get_str("runtime"), Some("node"));
+        assert_eq!(parsed.get_str("profiler"), Some("V8 CPU profiler"));
+        let total = parsed.get("total_ms").and_then(Json::as_f64).unwrap_or(0.0);
+        assert!(total > 0.0);
+        let functions = parsed
+            .get("functions")
+            .and_then(Json::as_array)
+            .map(<[Json]>::len)
+            .unwrap_or(0);
+        assert!(functions > 0);
+        let ceiling = parsed.get("ceiling").and_then(Json::as_f64).unwrap_or(0.0);
+        assert!((1.0..=1000.0).contains(&ceiling));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

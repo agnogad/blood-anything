@@ -3,18 +3,22 @@ mod audit;
 mod blood;
 mod cases;
 mod cli;
+mod diagnostics;
 mod extras;
 mod fs_util;
 mod json;
 mod mcp;
 mod process;
+mod profile;
+mod provenance;
 mod sha256;
 mod workflow;
 
 use analyze::{analyze_repo, format_analysis_human, format_analysis_json};
 use cli::{HELP_TEXT, VERSION, parse_args};
 use extras::{
-    cmd_cases, cmd_confidence, cmd_drift, cmd_log, cmd_obligations, cmd_selftest, cmd_worth_it,
+    cmd_cases, cmd_confidence, cmd_drift, cmd_log, cmd_obligations, cmd_profile, cmd_selftest,
+    cmd_worth_it,
 };
 use std::env;
 use std::path::Path;
@@ -60,6 +64,11 @@ fn run() -> Result<bool, String> {
         "worth-it" => {
             let target = args.positionals.first().map_or(".", String::as_str);
             print!("{}", cmd_worth_it(opts, target)?);
+            Ok(true)
+        }
+        "profile" => {
+            let target = args.positionals.first().map_or(".", String::as_str);
+            print!("{}", cmd_profile(opts, target)?);
             Ok(true)
         }
         "cases" => {

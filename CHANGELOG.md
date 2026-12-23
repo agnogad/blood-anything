@@ -4,6 +4,68 @@ All notable changes to this project are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.3.0 — 2026-12-23
+
+### Added
+
+- Recording provenance: `record` writes `recorded-from.json` (case digest,
+  original command, source-tree fingerprint, tool version). `gate`, `drift`,
+  `confidence`, and `obligations` reject tampered, invalid, or stale recordings
+  with actionable re-record messages.
+- `record <unit> --cmd <cmd>` now works without a cases file and automatically
+  merges a deterministic edge-case suite (`--no-edge-cases` opts out). Cases
+  carry `source` tags (`edge`, `input`, `fuzz`, `manual`) persisted in
+  `cases.jsonl`, while recording metadata binds the recording to its original
+  command and source tree.
+- New `gate` checks: `recording` integrity and `literals` anti-hardcoding scan
+  (catches ports that embed recorded expected outputs as literal answer tables;
+  `// recorded-literal: <reason>` documents intentional literals).
+- Held-out differential gate inputs use fresh single-edit perturbations plus
+  semantic mutations instead of replaying recorded seeds, with mismatch group
+  IDs and first-diff locations in failure details.
+- `gate` writes a machine-readable receipt to `.blood-anything/last-gate.json`
+  with schema, source/case digests, differential seed, and verdict.
+- `diff` groups mismatches by cause using stable FNV-1a group IDs, reports the
+  first differing line/column/context, supports `--all`, writes
+  `.blood-anything/last-diff.json`, and emits richer JSON.
+- `cases <unit> [--stats] [--minimize] [--minimize --write]` now reports
+  input/output shapes plus source distribution, dedupes exact duplicate
+  `(input, args)` cases atomically, keeps cases with conflicting expected
+  outputs visible, and preserves valid provenance after `--write`.
+- `fuzz` gained semantic generators (numeric, unicode, JSON, shell edge cases,
+  and mutations) plus `--keep`, which appends failing inputs to
+  `cases/cases.jsonl` as `source=fuzz` regression cases with groups and
+  first-diff details.
+- New `profile [path] --cmd <cmd>` command and measured profiling in `worth-it`:
+  Node.js workloads run under V8's `--cpu-prof`, Python workloads under
+  `cProfile`; results report hottest functions, locations, share, and an
+  explicit Amdahl ceiling (`ceiling_basis: measured-profile`), falling back to
+  the conservative heuristic when unsupported.
+- `analyze` now resolves local imports per language, orders candidates
+  dependency-first, includes `imported_by` counts and risk flags with
+  `file:line` locations, and reports the expanded JSON schema.
+- Expanded `selftest` to 11 planted checks, adding hardcoded-output detection,
+  diff grouping/first-diff location, recording provenance ok/tamper/stale, and
+  case minimization coverage.
+- MCP server: added `blood_profile` and `blood_selftest`, plus new parameters
+  for `blood_record` (`no_edge_cases`), `blood_diff` (`all`), `blood_fuzz`
+  (`keep`), and `blood_cases` (`write`) — 20 tools total.
+
+### Changed
+
+- `bridge` and command hints now suggest `record <unit> --cmd '<command>'`.
+- `diff`, `gate`, and replay human/JSON output include mismatch groups and
+  first-difference context; gate JSON bumped to schema 2.
+- `drift` and `confidence` surface recording status and gate receipt status.
+
+### Fixed
+
+- `cases --minimize` no longer silently drops cases where the same
+  `(input, args)` produced different expected outputs; those conflicts are
+  retained and reported.
+- `cases --minimize --write` only rewrites provenance when the existing
+  recording was valid, so it cannot launder an already-tampered recording.
+
 ## 0.2.0 — 2026-12-23
 
 ### Added

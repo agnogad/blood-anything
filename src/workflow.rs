@@ -4,13 +4,21 @@ use crate::blood::{
     detect_tests, ensure_built, find_compiler, load_unit, run_check, run_tests, scaffold_unit,
     source_has_unsafe, unit_dir,
 };
-use crate::cases::{Case, generate_inputs, load_cases, validate_recorded, write_cases};
+use crate::cases::{
+    Case, edge_cases, generate_held_out, generate_inputs, load_cases, merge_cases,
+    validate_recorded, write_cases,
+};
 use crate::cli::{Options, VERSION};
+use crate::diagnostics::{MismatchSignature, classify_mismatch, find_hardcoded_outputs};
 use crate::fs_util::find_in_path;
 use crate::fs_util::tool_version;
 use crate::fs_util::write_file_atomic;
 use crate::json::Json;
 use crate::process::{run_program, run_shell};
+use crate::provenance::{
+    GateReceipt, cases_digest, check_integrity, now_epoch_secs, receipt_dir, write_gate_receipt,
+    write_recording_meta,
+};
 use crate::sha256::sha256_hex;
 use std::env;
 use std::fs;
@@ -26,7 +34,8 @@ pub const RULES_TEXT: &str = "\
 3. Pure leaf first: keep business logic pure and wire IO at the root.
 4. Linear/affine resources: model handles and buffers so they cannot leak or double-free.
 5. Honest verification: `build` runs the real `blood` compiler, `diff` replays
-   recorded cases against the compiled binary, and `gate` never passes without a
+   recorded cases against the compiled binary, `gate` verifies recording
+   provenance and rejects hardcoded answer tables, and never passes without a
    real build and real replay.
 ";
 
@@ -152,7 +161,7 @@ pub fn cmd_bridge(opts: &Options, raw_unit: &str) -> Result<String, String> {
         .to_compact_string())
     } else {
         Ok(format!(
-            "Bridged Blood unit '{}' at {}\n  - package.blood (entry: {})\n  - blood-anything.json\n  - src/port.blood\n  - cases/.gitkeep\nNext: blood-anything record {} --cases <cases.jsonl> --cmd '<original command>'",
+            "Bridged Blood unit '{}' at {}\n  - package.blood (entry: {})\n  - blood-anything.json\n  - src/port.blood\n  - cases/.gitkeep\nNext: blood-anything record {} --cmd '<original command>'",
             manifest.unit,
             paths.dir.display(),
             manifest.entry,
@@ -163,15 +172,27 @@ pub fn cmd_bridge(opts: &Options, raw_unit: &str) -> Result<String, String> {
 
 pub fn cmd_record(opts: &Options, raw_unit: &str) -> Result<String, String> {
     let (paths, mut manifest) = load_unit(&opts.cwd, raw_unit)?;
-    let Some(cases_file) = &opts.cases_file else {
+    if opts.cases_file.is_none() && opts.cmd.is_none() {
         return Err(format!(
-            "record requires --cases <file> with input cases for '{}' (and optionally --cmd '<original command>' to capture expected output from the original program)",
+            "record requires --cases <file> or --cmd '<original command>' for '{}' (with --cmd alone it records a built-in edge-case suite)",
             manifest.unit
         ));
+    }
+    let mut cases = match &opts.cases_file {
+        Some(cases_file) => load_cases(cases_file)?,
+        None => Vec::new(),
     };
-    let mut cases = load_cases(cases_file)?;
 
     let used_oracle = opts.cmd.is_some();
+    let mut edge_added = 0usize;
+    if used_oracle && !opts.no_edge_cases {
+        for case in &mut cases {
+            if case.source.is_none() {
+                case.source = Some("input".to_string());
+            }
+        }
+        edge_added = merge_cases(&mut cases, edge_cases());
+    }
     if let Some(command) = &opts.cmd {
         for case in &mut cases {
             let captured = run_shell(command, &case.args, &opts.cwd, case.input.as_bytes())
@@ -193,12 +214,29 @@ pub fn cmd_record(opts: &Options, raw_unit: &str) -> Result<String, String> {
     if cases.is_empty() {
         return Err(format!(
             "cases file {} contains no cases",
-            cases_file.display()
+            opts.cases_file
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "(generated)".to_string())
         ));
     }
-
+    // Wrap very large outputs? No, store exact output. Reject pathological sizes
+    // only when the recorded case makes the JSONL impossible to keep safe.
     write_cases(&paths.cases, &cases)?;
     manifest.save(&paths.dir)?;
+    let meta = write_recording_meta(&opts.cwd, &paths, &manifest, &cases, VERSION)?;
+    let _ = crate::audit::append_event(
+        &opts.cwd,
+        "record",
+        Some(&manifest.unit),
+        "ok",
+        &format!(
+            "{} cases ({} edge) sha256 {}",
+            cases.len(),
+            edge_added,
+            &meta.cases_sha256[..12.min(meta.cases_sha256.len())]
+        ),
+    );
 
     let count = cases.len();
     if opts.json {
@@ -209,8 +247,14 @@ pub fn cmd_record(opts: &Options, raw_unit: &str) -> Result<String, String> {
                 "cases_recorded",
                 Json::Int(i64::try_from(count).unwrap_or(i64::MAX)),
             ),
+            (
+                "edge_cases_added",
+                Json::Int(i64::try_from(edge_added).unwrap_or(i64::MAX)),
+            ),
             ("path", Json::string(paths.cases.display().to_string())),
             ("verified_with_oracle", Json::Bool(used_oracle)),
+            ("cases_sha256", Json::string(&meta.cases_sha256)),
+            ("source_sha256", Json::string(&meta.source_sha256)),
             (
                 "original_cmd",
                 Json::opt_string(manifest.original_cmd.as_deref()),
@@ -223,8 +267,13 @@ pub fn cmd_record(opts: &Options, raw_unit: &str) -> Result<String, String> {
         } else {
             " (expected outputs taken from the cases file)"
         };
+        let edge_note = if edge_added > 0 {
+            format!(", {edge_added} generated edge cases added")
+        } else {
+            String::new()
+        };
         Ok(format!(
-            "Recorded {count} cases for '{}' at {}{note}",
+            "Recorded {count} cases for '{}' at {}{note}{edge_note}",
             manifest.unit,
             paths.cases.display()
         ))
@@ -274,6 +323,7 @@ pub struct CaseOutcome {
     pub expected_exit: i32,
     pub got_exit: i32,
     pub args: Vec<String>,
+    pub signature: Option<MismatchSignature>,
 }
 
 #[derive(Debug, Clone)]
@@ -298,20 +348,27 @@ fn replay_cases(binary: &Path, cwd: &Path, cases: &[Case]) -> Result<ReplayRepor
         let captured = run_program(binary, &case.args, cwd, case.input.as_bytes())
             .map_err(|err| format!("failed to run port binary for case '{}': {err}", case.id))?;
         let got_exit = captured.exit_code();
+        let got = captured.stdout_str();
         let output_match = captured.stdout == expected.as_bytes();
         let exit_match = got_exit == expected_exit;
         let passed = output_match && exit_match;
         if passed {
             matched += 1;
         }
+        let signature = if passed {
+            None
+        } else {
+            Some(classify_mismatch(&expected, &got, expected_exit, got_exit))
+        };
         outcomes.push(CaseOutcome {
             id: case.id.clone(),
             passed,
             expected,
-            got: captured.stdout_str(),
+            got,
             expected_exit,
             got_exit,
             args: case.args.clone(),
+            signature,
         });
     }
     Ok(ReplayReport {
@@ -340,13 +397,68 @@ fn preview(text: &str, limit: usize) -> String {
     }
 }
 
+#[derive(Debug, Clone)]
+struct MismatchGroup {
+    id: String,
+    category: &'static str,
+    count: usize,
+    first_case: String,
+}
+
+fn mismatch_groups(outcomes: &[CaseOutcome]) -> Vec<MismatchGroup> {
+    let mut order: Vec<MismatchGroup> = Vec::new();
+    for outcome in outcomes.iter().filter(|outcome| !outcome.passed) {
+        let Some(signature) = &outcome.signature else {
+            continue;
+        };
+        if let Some(group) = order.iter_mut().find(|group| group.id == signature.id) {
+            group.count += 1;
+        } else {
+            order.push(MismatchGroup {
+                id: signature.id.clone(),
+                category: signature.category,
+                count: 1,
+                first_case: outcome.id.clone(),
+            });
+        }
+    }
+    order.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.id.cmp(&b.id)));
+    order
+}
+
+fn signature_json(signature: &MismatchSignature) -> Json {
+    let mut entries = vec![
+        ("id", Json::string(&signature.id)),
+        ("key", Json::string(&signature.key)),
+        ("category", Json::string(signature.category)),
+    ];
+    if let Some(diff) = &signature.first_diff {
+        entries.push((
+            "first_diff",
+            Json::object(vec![
+                (
+                    "line",
+                    Json::Int(i64::try_from(diff.line).unwrap_or(i64::MAX)),
+                ),
+                (
+                    "column",
+                    Json::Int(i64::try_from(diff.column).unwrap_or(i64::MAX)),
+                ),
+                ("kind", Json::string(diff.kind)),
+                ("context", Json::string(&diff.context)),
+            ]),
+        ));
+    }
+    Json::object(entries)
+}
+
 fn replay_json(unit: &str, report: &ReplayReport) -> String {
     let cases = Json::Array(
         report
             .outcomes
             .iter()
             .map(|outcome| {
-                Json::object(vec![
+                let mut entries = vec![
                     ("id", Json::string(&outcome.id)),
                     ("passed", Json::Bool(outcome.passed)),
                     ("expected", Json::string(&outcome.expected)),
@@ -360,6 +472,26 @@ fn replay_json(unit: &str, report: &ReplayReport) -> String {
                         "args",
                         Json::Array(outcome.args.iter().cloned().map(Json::Str).collect()),
                     ),
+                ];
+                if let Some(signature) = &outcome.signature {
+                    entries.push(("mismatch", signature_json(signature)));
+                }
+                Json::object(entries)
+            })
+            .collect(),
+    );
+    let groups = Json::Array(
+        mismatch_groups(&report.outcomes)
+            .iter()
+            .map(|group| {
+                Json::object(vec![
+                    ("id", Json::string(&group.id)),
+                    ("category", Json::string(group.category)),
+                    (
+                        "count",
+                        Json::Int(i64::try_from(group.count).unwrap_or(i64::MAX)),
+                    ),
+                    ("first_case", Json::string(&group.first_case)),
                 ])
             })
             .collect(),
@@ -376,12 +508,13 @@ fn replay_json(unit: &str, report: &ReplayReport) -> String {
             "total",
             Json::Int(i64::try_from(report.total).unwrap_or(i64::MAX)),
         ),
+        ("groups", groups),
         ("cases", cases),
     ])
     .to_compact_string()
 }
 
-fn replay_human(unit: &str, report: &ReplayReport) -> String {
+fn replay_human(unit: &str, report: &ReplayReport, all: bool) -> String {
     if report.passed() {
         return format!(
             "diff '{}': {}/{} cases matched",
@@ -392,17 +525,46 @@ fn replay_human(unit: &str, report: &ReplayReport) -> String {
         "diff '{}': {}/{} cases matched\n",
         unit, report.matched, report.total
     );
-    for (shown, outcome) in report
+    let groups = mismatch_groups(&report.outcomes);
+    let distinct: usize = groups.iter().map(|group| group.count).sum();
+    out.push_str(&format!(
+        "distinct mismatch groups: {} ({} failing case(s))\n",
+        groups.len(),
+        distinct
+    ));
+    for group in groups.iter().take(10) {
+        out.push_str(&format!(
+            "  group {} [{}]: {} case(s), e.g. {}\n",
+            group.id, group.category, group.count, group.first_case
+        ));
+    }
+    if groups.len() > 10 {
+        out.push_str(&format!(
+            "  ... {} more groups (use --json)\n",
+            groups.len() - 10
+        ));
+    }
+    let limit = if all { usize::MAX } else { 20 };
+    let failing = report.total - report.matched;
+    for outcome in report
         .outcomes
         .iter()
         .filter(|outcome| !outcome.passed)
-        .enumerate()
+        .take(limit)
     {
-        if shown >= 10 {
-            out.push_str("  ... more mismatches omitted (use --json for all)\n");
-            break;
-        }
         out.push_str(&format!("  FAIL {}\n", outcome.id));
+        if let Some(signature) = &outcome.signature {
+            out.push_str(&format!(
+                "    group {} [{}]\n",
+                signature.id, signature.category
+            ));
+            if let Some(diff) = &signature.first_diff {
+                out.push_str(&format!(
+                    "    first diff at line {}, column {} ({})\n    {}\n",
+                    diff.line, diff.column, diff.kind, diff.context
+                ));
+            }
+        }
         if outcome.expected != outcome.got {
             out.push_str(&format!(
                 "    expected: \"{}\"\n    got:      \"{}\"\n",
@@ -417,6 +579,12 @@ fn replay_human(unit: &str, report: &ReplayReport) -> String {
             ));
         }
     }
+    if failing > limit {
+        out.push_str(&format!(
+            "  ... more mismatches omitted ({} total; use --all for every case or --json)\n",
+            failing
+        ));
+    }
     out
 }
 
@@ -427,10 +595,59 @@ pub fn cmd_diff(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
     let binary = ensure_built(&paths, &manifest)?;
     let report = replay_cases(&binary, &opts.cwd, &cases)?;
     let passed = report.passed();
+    // Save a compact local receipt so `next` and `confidence` can see it.
+    let source_sha = fs::read(&paths.source)
+        .map(|bytes| sha256_hex(&bytes))
+        .unwrap_or_default();
+    let receipt = Json::object(vec![
+        ("schema", Json::Int(1)),
+        ("unit", Json::string(&manifest.unit)),
+        ("passed", Json::Bool(passed)),
+        (
+            "matched",
+            Json::Int(i64::try_from(report.matched).unwrap_or(i64::MAX)),
+        ),
+        (
+            "total",
+            Json::Int(i64::try_from(report.total).unwrap_or(i64::MAX)),
+        ),
+        ("source_sha256", Json::string(&source_sha)),
+        ("cases_sha256", Json::string(cases_digest(&cases))),
+        (
+            "groups",
+            Json::Array(
+                mismatch_groups(&report.outcomes)
+                    .iter()
+                    .map(|group| {
+                        Json::object(vec![
+                            ("id", Json::string(&group.id)),
+                            ("category", Json::string(group.category)),
+                            (
+                                "count",
+                                Json::Int(i64::try_from(group.count).unwrap_or(i64::MAX)),
+                            ),
+                            ("first_case", Json::string(&group.first_case)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ]);
+    let _ = write_file_atomic(
+        &receipt_dir(&paths).join("last-diff.json"),
+        &format!("{}\n", receipt.to_pretty_string()),
+    );
+    let _ = crate::audit::append_event(
+        &opts.cwd,
+        "diff",
+        Some(&manifest.unit),
+        if passed { "pass" } else { "fail" },
+        &format!("{}/{} cases matched", report.matched, report.total),
+    );
     let text = if opts.json {
         replay_json(&manifest.unit, &report)
     } else {
-        replay_human(&manifest.unit, &report)
+        replay_human(&manifest.unit, &report, opts.all)
     };
     Ok((passed, text))
 }
@@ -499,6 +716,9 @@ pub struct GateReport {
     pub original_cmd: Option<String>,
     pub differential_checked: usize,
     pub differential_matched: usize,
+    pub differential_seed: Option<u64>,
+    pub recording_status: String,
+    pub receipt: Option<String>,
 }
 
 impl GateReport {
@@ -526,7 +746,7 @@ impl GateReport {
                 .collect(),
         );
         Json::object(vec![
-            ("schema", Json::Int(1)),
+            ("schema", Json::Int(2)),
             ("unit", Json::string(&self.unit)),
             ("verdict", Json::string(self.verdict())),
             ("passed", Json::Bool(self.passed())),
@@ -551,6 +771,15 @@ impl GateReport {
                 "differential_matched",
                 Json::Int(i64::try_from(self.differential_matched).unwrap_or(i64::MAX)),
             ),
+            (
+                "differential_seed",
+                match self.differential_seed {
+                    Some(seed) => Json::Int(i64::try_from(seed).unwrap_or(i64::MAX)),
+                    None => Json::Null,
+                },
+            ),
+            ("recording_status", Json::string(&self.recording_status)),
+            ("receipt", Json::opt_string(self.receipt.as_deref())),
             ("checks", checks),
         ])
         .to_compact_string()
@@ -565,6 +794,9 @@ impl GateReport {
                 check.status.label(),
                 preview(&check.detail, 200)
             ));
+        }
+        if let Some(receipt) = &self.receipt {
+            out.push_str(&format!("  receipt        : {receipt}\n"));
         }
         out
     }
@@ -590,7 +822,7 @@ fn differential_check(
     seed: u64,
 ) -> Result<(usize, usize, Option<String>), String> {
     let seeds: Vec<String> = cases.iter().map(|case| case.input.clone()).collect();
-    let inputs = generate_inputs(&seeds, count, seed);
+    let inputs = generate_held_out(&seeds, count, seed);
     let mut matched = 0usize;
     let mut first_failure: Option<String> = None;
     for (idx, input) in inputs.iter().enumerate() {
@@ -604,15 +836,28 @@ fn differential_check(
         if same_output && same_exit {
             matched += 1;
         } else if first_failure.is_none() {
+            let signature = classify_mismatch(
+                &original.stdout_str(),
+                &port.stdout_str(),
+                original.exit_code(),
+                port.exit_code(),
+            );
+            let location = signature
+                .first_diff
+                .as_ref()
+                .map(|diff| format!(" at line {} col {}", diff.line, diff.column))
+                .unwrap_or_default();
             first_failure = Some(format!(
-                "input \"{}\": original exit {} output \"{}\", port exit {} output \"{}\"",
+                "input \"{}\" (group {} [{}]{}): original exit {} output \"{}\", port exit {} output \"{}\"",
                 preview(input, 80),
+                signature.id,
+                signature.category,
+                location,
                 original.exit_code(),
                 preview(&original.stdout_str(), 80),
                 port.exit_code(),
                 preview(&port.stdout_str(), 80)
             ));
-            let _ = idx;
         }
     }
     Ok((inputs.len(), matched, first_failure))
@@ -644,6 +889,60 @@ pub fn run_gate(opts: &Options, raw_unit: &str) -> Result<GateReport, String> {
         ));
     } else {
         checks.push(Check::pass("no_unsafe", "no unsafe keyword found"));
+    }
+
+    let mut cases_ok = false;
+    let mut recorded: Vec<Case> = Vec::new();
+    match load_cases(&paths.cases) {
+        Ok(cases) => match validate_recorded(&cases) {
+            Ok(()) => {
+                cases_ok = true;
+                let count = cases.len();
+                recorded = cases;
+                checks.push(Check::pass("cases", format!("{count} recorded cases")));
+            }
+            Err(err) => checks.push(Check::fail("cases", err)),
+        },
+        Err(err) => checks.push(Check::fail("cases", err)),
+    }
+
+    let mut recording_status = "missing".to_string();
+    if cases_ok {
+        let integrity = check_integrity(&opts.cwd, &paths, &manifest, &recorded);
+        recording_status = integrity.status.as_str().to_string();
+        if integrity.ok() {
+            checks.push(Check::pass("recording", integrity.detail));
+        } else {
+            checks.push(Check::fail(
+                "recording",
+                format!(
+                    "recording {}: {}; re-run `blood-anything record {}` on the current source and cases",
+                    integrity.status.as_str(),
+                    integrity.detail,
+                    manifest.unit
+                ),
+            ));
+        }
+    } else {
+        checks.push(Check::skip(
+            "recording",
+            "recorded cases missing or invalid",
+        ));
+    }
+
+    if cases_ok && !source.trim().is_empty() {
+        let expected_outputs: Vec<String> = recorded
+            .iter()
+            .filter_map(|case| case.expected.clone())
+            .collect();
+        let hardcoded = find_hardcoded_outputs(&source, &expected_outputs);
+        if hardcoded.offending() {
+            checks.push(Check::fail("literals", hardcoded.detail()));
+        } else {
+            checks.push(Check::pass("literals", hardcoded.detail()));
+        }
+    } else {
+        checks.push(Check::skip("literals", "recorded cases or source missing"));
     }
 
     let compiler = find_compiler();
@@ -692,21 +991,6 @@ pub fn run_gate(opts: &Options, raw_unit: &str) -> Result<GateReport, String> {
         checks.push(Check::skip("blood_build", "compiler missing"));
     }
 
-    let mut cases_ok = false;
-    let mut recorded: Vec<Case> = Vec::new();
-    match load_cases(&paths.cases) {
-        Ok(cases) => match validate_recorded(&cases) {
-            Ok(()) => {
-                cases_ok = true;
-                let count = cases.len();
-                recorded = cases;
-                checks.push(Check::pass("cases", format!("{count} recorded cases")));
-            }
-            Err(err) => checks.push(Check::fail("cases", err)),
-        },
-        Err(err) => checks.push(Check::fail("cases", err)),
-    }
-
     let mut matched = 0usize;
     let total = recorded.len();
     if build_ok && cases_ok {
@@ -719,14 +1003,20 @@ pub fn run_gate(opts: &Options, raw_unit: &str) -> Result<GateReport, String> {
                         format!("{}/{} cases matched", report.matched, report.total),
                     ));
                 } else {
+                    let groups = mismatch_groups(&report.outcomes);
                     let first = report
                         .outcomes
                         .iter()
                         .find(|outcome| !outcome.passed)
                         .map(|outcome| {
                             format!(
-                                "case '{}' (expected exit {}, got {}; expected \"{}\", got \"{}\")",
+                                "case '{}' (group {}; expected exit {}, got {}; expected \"{}\", got \"{}\")",
                                 outcome.id,
+                                outcome
+                                    .signature
+                                    .as_ref()
+                                    .map(|sig| sig.id.as_str())
+                                    .unwrap_or("?"),
                                 outcome.expected_exit,
                                 outcome.got_exit,
                                 preview(&outcome.expected, 80),
@@ -737,8 +1027,10 @@ pub fn run_gate(opts: &Options, raw_unit: &str) -> Result<GateReport, String> {
                     checks.push(Check::fail(
                         "replay",
                         format!(
-                            "{}/{} cases matched; first mismatch: {first}",
-                            report.matched, report.total
+                            "{}/{} cases matched ({} distinct mismatch group(s)); first mismatch: {first}",
+                            report.matched,
+                            report.total,
+                            groups.len()
                         ),
                     ));
                 }
@@ -774,10 +1066,12 @@ pub fn run_gate(opts: &Options, raw_unit: &str) -> Result<GateReport, String> {
     let command = opts.cmd.clone().or_else(|| manifest.original_cmd.clone());
     let mut differential_checked = 0usize;
     let mut differential_matched = 0usize;
+    let mut differential_seed: Option<u64> = None;
     if let Some(command) = &command {
         if build_ok && cases_ok {
             let count = opts.iterations.unwrap_or(16).min(1000);
             let seed = opts.seed.unwrap_or(0x00b1_00d5_eed0_0001);
+            differential_seed = Some(seed);
             match differential_check(command, &opts.cwd, &paths.binary, &recorded, count, seed) {
                 Ok((checked, matched_diff, failure)) => {
                     differential_checked = checked;
@@ -785,12 +1079,14 @@ pub fn run_gate(opts: &Options, raw_unit: &str) -> Result<GateReport, String> {
                     if let Some(failure) = failure {
                         checks.push(Check::fail(
                             "differential",
-                            format!("{matched_diff}/{checked} fresh inputs matched; {failure}"),
+                            format!(
+                                "{matched_diff}/{checked} held-out inputs matched (seed {seed}); {failure}"
+                            ),
                         ));
                     } else {
                         checks.push(Check::pass(
                             "differential",
-                            format!("{checked}/{checked} fresh inputs matched"),
+                            format!("{checked}/{checked} held-out inputs matched (seed {seed})"),
                         ));
                     }
                 }
@@ -805,8 +1101,46 @@ pub fn run_gate(opts: &Options, raw_unit: &str) -> Result<GateReport, String> {
     } else {
         checks.push(Check::skip(
             "differential",
-            "no original_cmd recorded (record --cmd enables fresh-input checks)",
+            "no original_cmd recorded (record --cmd enables held-out checks)",
         ));
+    }
+
+    let source_sha256 = fs::read(&paths.source)
+        .map(|bytes| sha256_hex(&bytes))
+        .unwrap_or_default();
+    let cases_sha256 = cases_digest(&recorded);
+    let verdict = if checks.iter().all(|check| check.status != CheckStatus::Fail) {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    let receipt = GateReceipt {
+        unit: manifest.unit.clone(),
+        verdict: verdict.to_string(),
+        passed: verdict == "PASS",
+        tool_version: VERSION.to_string(),
+        source_sha256,
+        cases_sha256,
+        recording_status: recording_status.clone(),
+        compiler: compiler.as_ref().map(|c| c.describe()),
+        matched,
+        total,
+        differential_seed,
+        differential_checked,
+        differential_matched,
+        created_at: now_epoch_secs(),
+    };
+    let mut receipt_path: Option<String> = None;
+    match write_gate_receipt(&paths, &receipt) {
+        Ok(()) => {
+            receipt_path = Some(
+                receipt_dir(&paths)
+                    .join("last-gate.json")
+                    .display()
+                    .to_string(),
+            );
+        }
+        Err(err) => checks.push(Check::fail("receipt", err)),
     }
 
     Ok(GateReport {
@@ -814,10 +1148,13 @@ pub fn run_gate(opts: &Options, raw_unit: &str) -> Result<GateReport, String> {
         checks,
         matched,
         total,
-        compiler: compiler.as_ref().map(|c| c.describe()),
+        compiler: compiler.map(|c| c.describe()),
         original_cmd: command,
         differential_checked,
         differential_matched,
+        differential_seed,
+        recording_status,
+        receipt: receipt_path,
     })
 }
 
@@ -839,7 +1176,7 @@ pub fn cmd_shadow(opts: &Options, raw_unit: &str) -> Result<(bool, String), Stri
         .or_else(|| manifest.original_cmd.clone())
         .ok_or_else(|| {
             format!(
-                "shadow requires an original command for '{}'; run `blood-anything record {} --cases <file> --cmd '<command>'` or pass --cmd",
+                "shadow requires an original command for '{}'; run `blood-anything record {} --cmd '<command>'` or pass --cmd",
                 manifest.unit, manifest.unit
             )
         })?;
@@ -856,7 +1193,7 @@ pub fn cmd_shadow(opts: &Options, raw_unit: &str) -> Result<(bool, String), Stri
         if passed {
             matched += 1;
         }
-        outcomes.push(Json::object(vec![
+        let mut entries = vec![
             ("id", Json::string(&case.id)),
             ("passed", Json::Bool(passed)),
             ("original_output", Json::string(original.stdout_str())),
@@ -866,7 +1203,17 @@ pub fn cmd_shadow(opts: &Options, raw_unit: &str) -> Result<(bool, String), Stri
                 Json::Int(i64::from(original.exit_code())),
             ),
             ("port_exit_code", Json::Int(i64::from(port.exit_code()))),
-        ]));
+        ];
+        if !passed {
+            let signature = classify_mismatch(
+                &original.stdout_str(),
+                &port.stdout_str(),
+                original.exit_code(),
+                port.exit_code(),
+            );
+            entries.push(("mismatch", signature_json(&signature)));
+        }
+        outcomes.push(Json::object(entries));
     }
     let passed = matched == cases.len();
     let report_json = Json::object(vec![
@@ -902,10 +1249,19 @@ pub fn cmd_shadow(opts: &Options, raw_unit: &str) -> Result<(bool, String), Stri
     {
         let id = case.get_str("id").unwrap_or("?");
         let ok = case.get_bool("passed").unwrap_or(false);
-        markdown.push_str(&format!(
-            "- `{id}`: {}\n",
-            if ok { "match" } else { "MISMATCH" }
-        ));
+        if ok {
+            markdown.push_str(&format!("- `{id}`: match\n"));
+        } else {
+            let category = case
+                .get("mismatch")
+                .and_then(|m| m.get_str("category"))
+                .unwrap_or("content");
+            let group = case
+                .get("mismatch")
+                .and_then(|m| m.get_str("id"))
+                .unwrap_or("?");
+            markdown.push_str(&format!("- `{id}`: MISMATCH (group {group}, {category})\n"));
+        }
     }
     let md_path = paths.dir.join("shadow-report.md");
     write_file_atomic(&md_path, &markdown)?;
@@ -936,7 +1292,7 @@ pub fn cmd_fuzz(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
         .or_else(|| manifest.original_cmd.clone())
         .ok_or_else(|| {
             format!(
-                "fuzz requires an original command for '{}'; run `blood-anything record {} --cases <file> --cmd '<command>'` or pass --cmd",
+                "fuzz requires an original command for '{}'; run `blood-anything record {} --cmd '<command>'` or pass --cmd",
                 manifest.unit, manifest.unit
             )
         })?;
@@ -954,6 +1310,7 @@ pub fn cmd_fuzz(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
     let inputs = generate_inputs(&seeds, count, seed);
 
     let mut failures = Vec::new();
+    let mut regression_cases: Vec<Case> = Vec::new();
     let mut matched = 0usize;
     for (idx, input) in inputs.iter().enumerate() {
         let case_args = &cases[idx % cases.len()].args;
@@ -964,7 +1321,13 @@ pub fn cmd_fuzz(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
         if same_output && same_exit {
             matched += 1;
         } else {
-            failures.push(Json::object(vec![
+            let signature = classify_mismatch(
+                &original.stdout_str(),
+                &port.stdout_str(),
+                original.exit_code(),
+                port.exit_code(),
+            );
+            let mut entries = vec![
                 ("index", Json::Int(i64::try_from(idx).unwrap_or(i64::MAX))),
                 ("input", Json::string(input)),
                 ("original_output", Json::string(original.stdout_str())),
@@ -974,14 +1337,62 @@ pub fn cmd_fuzz(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
                     Json::Int(i64::from(original.exit_code())),
                 ),
                 ("port_exit_code", Json::Int(i64::from(port.exit_code()))),
-            ]));
+                ("group", Json::string(&signature.id)),
+                ("category", Json::string(signature.category)),
+            ];
+            if let Some(diff) = &signature.first_diff {
+                entries.push((
+                    "first_diff",
+                    Json::object(vec![
+                        (
+                            "line",
+                            Json::Int(i64::try_from(diff.line).unwrap_or(i64::MAX)),
+                        ),
+                        (
+                            "column",
+                            Json::Int(i64::try_from(diff.column).unwrap_or(i64::MAX)),
+                        ),
+                        ("kind", Json::string(diff.kind)),
+                        ("context", Json::string(&diff.context)),
+                    ]),
+                ));
+            }
+            failures.push(Json::object(entries));
+            if opts.keep {
+                regression_cases.push(Case {
+                    id: format!("fuzz-{seed}-{idx}"),
+                    input: input.clone(),
+                    args: case_args.clone(),
+                    expected: Some(original.stdout_str()),
+                    exit_code: Some(original.exit_code()),
+                    source: Some("fuzz".to_string()),
+                });
+            }
         }
     }
     let failed = failures.len();
     let passed = failed == 0;
+    let mut kept = 0usize;
+    if opts.keep && !regression_cases.is_empty() {
+        let mut all_cases = cases;
+        kept = merge_cases(&mut all_cases, regression_cases);
+        if kept > 0 {
+            write_cases(&paths.cases, &all_cases)?;
+        }
+    }
+    let _ = crate::audit::append_event(
+        &opts.cwd,
+        "fuzz",
+        Some(&manifest.unit),
+        if passed { "pass" } else { "fail" },
+        &format!(
+            "{matched}/{} fresh inputs matched (seed {seed}, kept {kept})",
+            inputs.len()
+        ),
+    );
     let text = if opts.json {
         Json::object(vec![
-            ("schema", Json::Int(1)),
+            ("schema", Json::Int(2)),
             ("unit", Json::string(&manifest.unit)),
             ("passed", Json::Bool(passed)),
             ("seed", Json::Int(i64::try_from(seed).unwrap_or(i64::MAX))),
@@ -997,6 +1408,7 @@ pub fn cmd_fuzz(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
                 "failed",
                 Json::Int(i64::try_from(failed).unwrap_or(i64::MAX)),
             ),
+            ("kept", Json::Int(i64::try_from(kept).unwrap_or(i64::MAX))),
             ("original_cmd", Json::string(&command)),
             ("failures", Json::Array(failures)),
         ])
@@ -1015,8 +1427,10 @@ pub fn cmd_fuzz(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
             let port = failure.get_str("port_output").unwrap_or("");
             let oexit = failure.get_i64("original_exit_code").unwrap_or(-1);
             let pexit = failure.get_i64("port_exit_code").unwrap_or(-1);
+            let group = failure.get_str("group").unwrap_or("?");
+            let category = failure.get_str("category").unwrap_or("content");
             out.push_str(&format!(
-                "  MISMATCH input \"{}\": original exit {oexit} \"{}\", port exit {pexit} \"{}\"\n",
+                "  MISMATCH [{group} {category}] input \"{}\": original exit {oexit} \"{}\", port exit {pexit} \"{}\"\n",
                 preview(input, 80),
                 preview(original, 80),
                 preview(port, 80)
@@ -1024,6 +1438,12 @@ pub fn cmd_fuzz(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
         }
         if failed > 5 {
             out.push_str(&format!("  ... {} more mismatches\n", failed - 5));
+        }
+        if kept > 0 {
+            out.push_str(&format!(
+                "  kept {kept} failing input(s) in {} (source=fuzz)\n",
+                paths.cases.display()
+            ));
         }
         out
     };
@@ -1719,6 +2139,111 @@ mod tests {
         assert_eq!(cases[0].expected.as_deref(), Some("HELLO"));
         let manifest = UnitManifest::load(&dir.join("blood/upper")).unwrap();
         assert_eq!(manifest.original_cmd.as_deref(), Some(command));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_with_cmd_alone_adds_edge_cases_and_provenance() {
+        let dir = temp_dir("record-edge");
+        let opts = Options::for_cwd(dir.to_str().unwrap());
+        cmd_bridge(&opts, "edge").unwrap();
+        #[cfg(not(windows))]
+        let command = "cat";
+        #[cfg(windows)]
+        let command = "cmd /C more";
+        let record_opts = Options {
+            cmd: Some(command.to_string()),
+            ..opts.clone()
+        };
+        let out = cmd_record(&record_opts, "edge").unwrap();
+        assert!(out.contains("generated edge cases added"));
+        let expected_count = edge_cases().len();
+        let cases = load_cases(&dir.join("blood/edge/cases/cases.jsonl")).unwrap();
+        assert_eq!(cases.len(), expected_count);
+        assert!(
+            cases
+                .iter()
+                .all(|case| case.source.as_deref() == Some("edge"))
+        );
+        let (paths, manifest) = load_unit(&dir, "edge").unwrap();
+        assert_eq!(manifest.original_cmd.as_deref(), Some(command));
+        let meta = crate::provenance::load_recording_meta(&paths).unwrap();
+        assert_eq!(meta.cases_count, expected_count);
+        assert_eq!(meta.unit, "edge");
+        assert_eq!(meta.original_cmd.as_deref(), Some(command));
+        assert_eq!(meta.cases_sha256.len(), 64);
+        assert_eq!(meta.source_sha256.len(), 64);
+
+        let no_edge = Options {
+            cmd: Some(command.to_string()),
+            no_edge_cases: true,
+            ..opts
+        };
+        assert!(cmd_record(&no_edge, "edge").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_flags_hardcoded_literals_and_tampered_recordings() {
+        let dir = temp_dir("gate-static");
+        let opts = Options::for_cwd(dir.to_str().unwrap());
+        cmd_bridge(&opts, "guard").unwrap();
+        #[cfg(not(windows))]
+        let command = "cat";
+        #[cfg(windows)]
+        let command = "cmd /C more";
+        let record_opts = Options {
+            cmd: Some(command.to_string()),
+            ..opts.clone()
+        };
+        cmd_record(&record_opts, "guard").unwrap();
+        let cases_path = dir.join("blood/guard/cases/cases.jsonl");
+        let cases = load_cases(&cases_path).unwrap();
+        let mut values: Vec<String> = Vec::new();
+        for case in &cases {
+            let Some(value) = case.expected.as_ref() else {
+                continue;
+            };
+            if value.len() >= 4
+                && value.len() <= 20
+                && value
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || " .,-_:/".contains(ch))
+                && !values.contains(value)
+            {
+                values.push(value.clone());
+                if values.len() == 3 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(values.len(), 3, "test needs three literal-friendly outputs");
+        let source = format!(
+            "namespace guard\n\npub fn port_guard(input: str) -> str {{\n    if input == \"a\" {{ \"{}\" }} else if input == \"b\" {{ \"{}\" }} else {{ \"{}\" }}\n}}\n",
+            values[0], values[1], values[2]
+        );
+        write(&dir.join("blood/guard/src/port.blood"), &source);
+
+        let gate = run_gate(&opts, "guard").unwrap();
+        let find = |name: &str| gate.checks.iter().find(|check| check.name == name).unwrap();
+        assert_eq!(find("recording").status, CheckStatus::Pass);
+        assert_eq!(find("literals").status, CheckStatus::Fail);
+        assert_eq!(gate.recording_status, "ok");
+        assert!(gate.receipt.is_some());
+
+        let mut tampered = cases;
+        let first = tampered[0].expected.clone().unwrap_or_default();
+        tampered[0].expected = Some(format!("{first}!"));
+        write_cases(&cases_path, &tampered).unwrap();
+        let gate = run_gate(&opts, "guard").unwrap();
+        assert_eq!(gate.recording_status, "tampered");
+        let recording = gate
+            .checks
+            .iter()
+            .find(|check| check.name == "recording")
+            .unwrap();
+        assert_eq!(recording.status, CheckStatus::Fail);
+        assert!(recording.detail.contains("tampered"));
         let _ = fs::remove_dir_all(&dir);
     }
 

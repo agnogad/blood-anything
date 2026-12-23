@@ -12,16 +12,17 @@ replays recorded inputs against the compiled Blood port.
 Usage: blood-anything <COMMAND> [OPTIONS]
 
 Commands:
-  analyze      1. Map a repository and write a ranked, ordered Blood migration plan
+  analyze      1. Map a repository and write a ranked, dependency-aware Blood plan
   worth-it     Profile a workload and estimate whether porting to Blood is worth it
+  profile      Profile a Node.js or Python workload and show the hottest functions
   bridge       2. Scaffold a Blood unit package with effect signatures (`needs`/`fails`)
-  record       3a. Record baseline cases into cases/cases.jsonl (optionally running --cmd)
-  cases        Inspect recorded cases (--stats, --minimize)
+  record       3a. Record baseline cases into cases/cases.jsonl (adds edge cases with --cmd)
+  cases        Inspect recorded cases (--stats, --minimize [--write])
   build        3b. Compile the Blood unit with `blood build`
   diff         3c. Replay recorded cases against the compiled Blood port
   drift        Re-run the original command on recorded cases to detect oracle drift
   bench        3d. Benchmark the port (and the original with --cmd or recorded oracle)
-  fuzz         3e. Differential fuzz the port against the original command
+  fuzz         3e. Differential fuzz the port against the original command (--keep saves failures)
   shadow       4. Compare the original command and the port side by side
   confidence   Report verification evidence and what recorded cases missed (alias: coverage)
   obligations  List units and remaining cutover blockers (--check exits non-zero)
@@ -50,9 +51,12 @@ Options:
   --seed <n>          Deterministic seed for fuzz and gate differential inputs
   --target <x>        Minimum speedup target for worth-it (default 1.30)
   --stats             Show input/output distribution stats for cases
-  --minimize          List duplicate (input, args) cases for cases
+  --minimize          Deduplicate (input, args) cases for cases (combine with --write)
+  --all               Show every failing case in diff instead of a summary
+  --no-edge-cases     Do not add the built-in deterministic edge-case suite in record
+  --keep              Append failing fuzz inputs to cases.jsonl as regression cases
   --check             Exit non-zero if obligations remain open
-  --write             Write .mcp.json for setup
+  --write             Write deduplicated cases (cases --minimize) or .mcp.json (setup)
   -h, --help          Print help
   -V, --version       Print version
 
@@ -74,6 +78,9 @@ pub struct Options {
     pub check: bool,
     pub target_speedup: Option<f64>,
     pub effects: Option<Vec<String>>,
+    pub all: bool,
+    pub no_edge_cases: bool,
+    pub keep: bool,
 }
 
 impl Default for Options {
@@ -92,6 +99,9 @@ impl Default for Options {
             check: false,
             target_speedup: None,
             effects: None,
+            all: false,
+            no_edge_cases: false,
+            keep: false,
         }
     }
 }
@@ -164,6 +174,18 @@ pub fn parse_args(args: Vec<String>) -> Result<ParsedArgs, String> {
                 "check" => {
                     reject_value(name)?;
                     options.check = true;
+                }
+                "all" => {
+                    reject_value(name)?;
+                    options.all = true;
+                }
+                "no-edge-cases" => {
+                    reject_value(name)?;
+                    options.no_edge_cases = true;
+                }
+                "keep" => {
+                    reject_value(name)?;
+                    options.keep = true;
                 }
                 "target" => {
                     let raw = take_value(name)?;
@@ -299,6 +321,7 @@ fn validate_options(parsed: &ParsedArgs) -> Result<(), String> {
             "cmd",
             &[
                 "bridge", "record", "shadow", "fuzz", "bench", "gate", "drift", "worth-it",
+                "profile",
             ],
         )?;
     }
@@ -312,7 +335,19 @@ fn validate_options(parsed: &ParsedArgs) -> Result<(), String> {
         allowed("effects", &["bridge"])?;
     }
     if opts.write {
-        allowed("write", &["setup"])?;
+        allowed("write", &["setup", "cases"])?;
+        if cmd == "cases" && !opts.minimize {
+            return Err("`cases --write` requires --minimize".to_string());
+        }
+    }
+    if opts.all {
+        allowed("all", &["diff"])?;
+    }
+    if opts.no_edge_cases {
+        allowed("no-edge-cases", &["record"])?;
+    }
+    if opts.keep {
+        allowed("keep", &["fuzz"])?;
     }
     if opts.stats || opts.minimize {
         allowed("stats/minimize", &["cases"])?;

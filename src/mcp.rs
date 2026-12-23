@@ -1,6 +1,9 @@
 use crate::analyze::{analyze_repo, format_analysis_json};
 use crate::cli::{Options, VERSION};
-use crate::extras::{cmd_cases, cmd_confidence, cmd_drift, cmd_log, cmd_obligations, cmd_worth_it};
+use crate::extras::{
+    cmd_cases, cmd_confidence, cmd_drift, cmd_log, cmd_obligations, cmd_profile, cmd_selftest,
+    cmd_worth_it,
+};
 use crate::json::{self, Json};
 use crate::workflow::{
     cmd_bench, cmd_bridge, cmd_build, cmd_diff, cmd_doctor, cmd_fuzz, cmd_gate, cmd_map,
@@ -124,7 +127,7 @@ fn tools_list() -> Json {
             (
                 "description",
                 Json::string(
-                    "Record baseline cases for a unit from a JSONL cases file, optionally capturing outputs from an original command.",
+                    "Record baseline cases for a unit: with --cmd it captures outputs and adds deterministic edge cases even without a cases file.",
                 ),
             ),
             (
@@ -135,8 +138,9 @@ fn tools_list() -> Json {
                         ("cases", "string"),
                         ("cmd", "string"),
                         ("cwd", "string"),
+                        ("no_edge_cases", "boolean"),
                     ],
-                    vec!["unit", "cases"],
+                    vec!["unit"],
                 ),
             ),
         ]),
@@ -159,7 +163,10 @@ fn tools_list() -> Json {
             ),
             (
                 "inputSchema",
-                string_prop(vec![("unit", "string"), ("cwd", "string")], vec!["unit"]),
+                schema(
+                    vec![("unit", "string"), ("cwd", "string"), ("all", "boolean")],
+                    vec!["unit"],
+                ),
             ),
         ]),
         Json::object(vec![
@@ -167,7 +174,7 @@ fn tools_list() -> Json {
             (
                 "description",
                 Json::string(
-                    "Run definition-of-done checks: manifest, safe source, blood check/build/test, replay and fresh-input differential checks.",
+                    "Run definition-of-done checks: manifest, safe source, recording integrity, anti-hardcoding literals, blood check/build/test, replay and held-out differential checks.",
                 ),
             ),
             (
@@ -239,6 +246,7 @@ fn tools_list() -> Json {
                         ("cmd", "string"),
                         ("iterations", "integer"),
                         ("seed", "integer"),
+                        ("keep", "boolean"),
                     ],
                     vec!["unit"],
                 ),
@@ -300,6 +308,7 @@ fn tools_list() -> Json {
                         ("cwd", "string"),
                         ("stats", "boolean"),
                         ("minimize", "boolean"),
+                        ("write", "boolean"),
                     ],
                     vec!["unit"],
                 ),
@@ -350,6 +359,32 @@ fn tools_list() -> Json {
             (
                 "description",
                 Json::string("Read the append-only audit trail in blood/audit.jsonl."),
+            ),
+            ("inputSchema", schema(vec![("cwd", "string")], Vec::new())),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_profile")),
+            (
+                "description",
+                Json::string(
+                    "Profile a Node.js or Python workload with the runtime's profiler and show hot functions and the Amdahl ceiling.",
+                ),
+            ),
+            (
+                "inputSchema",
+                schema(
+                    vec![("path", "string"), ("cwd", "string"), ("cmd", "string")],
+                    vec!["cmd"],
+                ),
+            ),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_selftest")),
+            (
+                "description",
+                Json::string(
+                    "Plant broken ports and recordings in a scratch directory and prove the checks catch them.",
+                ),
             ),
             ("inputSchema", schema(vec![("cwd", "string")], Vec::new())),
         ]),
@@ -445,19 +480,10 @@ fn run_tool(name: &str, args: &ToolArgs<'_>) -> Result<Json, Json> {
         }
         "blood_record" => {
             let unit = require_unit(args)?;
-            let Some(cases) = args.str("cases") else {
-                return Ok(text_result(
-                    &Json::object(vec![(
-                        "error",
-                        Json::string("missing required argument \"cases\""),
-                    )])
-                    .to_compact_string(),
-                    true,
-                ));
-            };
             let mut opts = args.options();
-            opts.cases_file = Some(std::path::PathBuf::from(cases));
+            opts.cases_file = args.str("cases").map(std::path::PathBuf::from);
             opts.cmd = args.str("cmd").map(str::to_string);
+            opts.no_edge_cases = args.bool("no_edge_cases").unwrap_or(false);
             match cmd_record(&opts, unit) {
                 Ok(out) => Ok(text_result(&out, false)),
                 Err(err) => Ok(text_result(
@@ -479,7 +505,8 @@ fn run_tool(name: &str, args: &ToolArgs<'_>) -> Result<Json, Json> {
         }
         "blood_diff" => {
             let unit = require_unit(args)?;
-            let opts = args.options();
+            let mut opts = args.options();
+            opts.all = args.bool("all").unwrap_or(false);
             match cmd_diff(&opts, unit) {
                 Ok((passed, out)) => Ok(text_result(&out, !passed)),
                 Err(err) => Ok(text_result(
@@ -541,6 +568,7 @@ fn run_tool(name: &str, args: &ToolArgs<'_>) -> Result<Json, Json> {
             opts.cmd = args.str("cmd").map(str::to_string);
             opts.iterations = args.usize("iterations");
             opts.seed = args.u64("seed");
+            opts.keep = args.bool("keep").unwrap_or(false);
             match cmd_fuzz(&opts, unit) {
                 Ok((passed, out)) => Ok(text_result(&out, !passed)),
                 Err(err) => Ok(text_result(
@@ -580,6 +608,7 @@ fn run_tool(name: &str, args: &ToolArgs<'_>) -> Result<Json, Json> {
             let mut opts = args.options();
             opts.stats = args.bool("stats").unwrap_or(false);
             opts.minimize = args.bool("minimize").unwrap_or(false);
+            opts.write = args.bool("write").unwrap_or(false);
             match cmd_cases(&opts, unit) {
                 Ok(out) => Ok(text_result(&out, false)),
                 Err(err) => Ok(text_result(
@@ -626,6 +655,28 @@ fn run_tool(name: &str, args: &ToolArgs<'_>) -> Result<Json, Json> {
             let opts = args.options();
             match cmd_log(&opts) {
                 Ok(out) => Ok(text_result(&out, false)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_profile" => {
+            let mut opts = args.options();
+            opts.cmd = args.str("cmd").map(str::to_string);
+            let path = args.str("path").unwrap_or(".");
+            match cmd_profile(&opts, path) {
+                Ok(out) => Ok(text_result(&out, false)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_selftest" => {
+            let opts = args.options();
+            match cmd_selftest(&opts) {
+                Ok((passed, out)) => Ok(text_result(&out, !passed)),
                 Err(err) => Ok(text_result(
                     &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
                     true,
@@ -774,6 +825,16 @@ mod tests {
             tools
                 .iter()
                 .any(|tool| tool.get_str("name") == Some("blood_gate"))
+        );
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool.get_str("name") == Some("blood_profile"))
+        );
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool.get_str("name") == Some("blood_selftest"))
         );
     }
 

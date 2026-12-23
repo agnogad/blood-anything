@@ -30,7 +30,7 @@ Scaffolds real <code>package.blood</code> units with <code>needs</code>/<code>fa
 <a href="#why-blood">Why Blood</a>
 </td>
 <td width="33%" valign="top">
-<b>18-tool MCP server</b><br>
+<b>20-tool MCP server</b><br>
 Connect Claude Code, Codex, or any MCP client over stdio JSON-RPC 2.0 with <code>blood-anything setup --write</code>.<br>
 <a href="#mcp-server">MCP setup</a>
 </td>
@@ -72,22 +72,24 @@ blood-anything doctor
 blood-anything analyze .
 ```
 
-If Blood is installed elsewhere, set `BLOOD_BIN` to the compiler executable. `analyze` scans source files (skipping build/cache directories), infers likely effects (`Pure`, `Fs`, `Net`, `Console`, `Error`), and ranks migration candidates without running your code or calling a model.
+If Blood is installed elsewhere, set `BLOOD_BIN` to the compiler executable. `analyze` scans source files (skipping build/cache directories), infers likely effects (`Pure`, `Fs`, `Net`, `Console`, `Error`), resolves local imports per language so dependencies are ordered before their callers, flags risk patterns with `file:line`, and ranks migration candidates without running your code or calling a model.
 
 ## Is Blood worth it?
 
-Before porting anything, measure a real workload. `worth-it` runs it multiple times, reports median/min/max latency, and gives an honest conservative ceiling estimate.
+Before porting anything, measure a real workload. `worth-it` runs it multiple times, reports median/min/max latency, and uses a real runtime profile when possible: `node <script>` is sampled with V8's `--cpu-prof`, and `python <script>` runs under `cProfile`. The hottest named function's runtime share becomes an explicit Amdahl ceiling (`measured-profile` basis). For other commands it falls back to a conservative heuristic and says so.
 
 ```sh
 blood-anything worth-it . --cmd "node bench.mjs" --target 1.3
+# Just the profile, with hot functions and source locations:
+blood-anything profile . --cmd "node bench.mjs"
 ```
 
 ```text
 # Is Blood worth it? Worth a closer look
 
 Workload `node bench.mjs` ran 5x (median 142.30 ms, min 138.10 ms, max 149.40 ms, exit 0).
-Conservative ceiling estimate: 6.67x (target: 1.30x).
-Note: this is a heuristic ceiling, not a benchmark guarantee. Porting a pure hot path lands below the ceiling.
+Ceiling estimate: 8.13x (basis: measured-profile; target: 1.30x).
+Measured hot function: hot at bench.mjs:1 (87.7% inclusive, 131.20 ms).
 
 - Best first candidate: src/parser.ts (TypeScript, 184 lines, effects: Pure)
 ```
@@ -98,7 +100,7 @@ When a workload is already fast or dominated by OS spawn overhead, it tells you 
 
 ### Check the verifier itself
 
-Run `selftest` in any directory. It plants intentionally broken ports (`unsafe` blocks, unbalanced delimiters, drifted oracle outputs, incomplete units) in a scratch folder and verifies that `blood-anything` refuses every one of them:
+Run `selftest` in any directory. It plants intentionally broken ports and recordings (hardcoded answer tables, `unsafe` blocks, unbalanced delimiters, drifted oracle outputs, tampered/stale recording provenance, duplicate cases, incomplete units) in a scratch folder and verifies that `blood-anything` catches every one of them:
 
 ```sh
 blood-anything selftest
@@ -121,15 +123,18 @@ analyze -> worth-it -> bridge -> record -> port src/port.blood -> build -> diff 
 # 1. Scaffold a real Blood package under blood/greet/
 blood-anything bridge greet --cmd "node original.mjs" --effects Console
 
-# 2. Record baseline inputs and capture expected stdout + exit codes
+# 2. Record baseline inputs and capture expected stdout + exit codes.
+#    --cmd alone also works: it merges a deterministic edge-case suite.
 cat > inputs.jsonl <<'JSONL'
 {"id":"empty","input":""}
 {"id":"world","input":"world"}
 JSONL
 blood-anything record greet --cases inputs.jsonl --cmd "node original.mjs"
+# or: blood-anything record greet --cmd "node original.mjs"
 
-# 3. Inspect case distribution and what the recording missed
+# 3. Inspect case distribution, dedupe, and see what the recording missed
 blood-anything cases greet --stats --minimize
+blood-anything cases greet --minimize --write   # atomic dedupe, keeps valid provenance
 blood-anything confidence greet
 
 # 4. Implement blood/greet/src/port.blood, then compile and verify
@@ -142,15 +147,16 @@ blood-anything gate greet --json
 blood-anything report greet
 ```
 
-**What a pass means.** `diff` compares exact stdout and exit codes against `cases/cases.jsonl`. `gate` enforces manifest validity, zero `unsafe`, balanced delimiters, real `blood check` / `blood build` / `blood test`, recorded replay, and differential fuzzing when `original_cmd` is set. Run `confidence <unit>` to see what edge cases (unicode, multiline, empty, whitespace, large payloads, error paths) were **not** exercised yet.
+**What a pass means.** `diff` compares exact stdout and exit codes against `cases/cases.jsonl`, groups mismatches by cause with stable IDs, and reports the first differing line/column. `gate` enforces manifest validity, zero `unsafe`, balanced delimiters, recording provenance (`recorded-from.json`), anti-hardcoding literal checks, real `blood check` / `blood build` / `blood test`, recorded replay, and held-out fresh differential inputs when `original_cmd` is set. Run `confidence <unit>` to see what edge cases (unicode, multiline, empty, whitespace, large payloads, error paths) and checks were **not** covered yet.
 
 ## Where should I start?
 
 | Your question | First step |
 | --- | --- |
-| Is Blood worth it for my workload? | `blood-anything worth-it . --cmd "<workload>"` |
+| Is Blood worth it for my workload? | `blood-anything worth-it . --cmd "<workload>"` (or `profile` for hot functions) |
 | Which file should I port first? | `blood-anything analyze .` (ranked by size and purity) |
 | Did my recording miss edge cases? | `blood-anything cases <unit> --stats --minimize` and `blood-anything confidence <unit>` |
+| Can I trust the recording and case file? | `blood-anything drift <unit>` and `blood-anything gate <unit>` (recording integrity) |
 | Did the original program change since recording? | `blood-anything drift <unit>` |
 | What still blocks cutover? | `blood-anything obligations --check` |
 | Can I trust the verifier itself? | `blood-anything selftest` |
@@ -203,21 +209,22 @@ TypeScript / JavaScript · Python · C · Go · Ruby · Java · Kotlin · PHP ·
 
 | Command | What it does |
 | --- | --- |
-| `analyze <path>` | Scan files, count lines by language, infer `Pure`/`Fs`/`Net`/`Console`/`Error` effects, and rank candidates. |
-| `worth-it [path] --cmd <cmd>` | Time a workload and estimate whether porting to Blood is worth it (`--target <x>`, `--iterations <n>`). |
+| `analyze <path>` | Scan files, count lines by language, infer `Pure`/`Fs`/`Net`/`Console`/`Error` effects, order by internal dependencies, flag risks with `file:line`, and rank candidates. |
+| `worth-it [path] --cmd <cmd>` | Time a workload, profile Node.js/Python when possible, and estimate whether porting to Blood is worth it (`--target <x>`, `--iterations <n>`). |
+| `profile [path] --cmd <cmd>` | Run V8 CPU profiler (`node`) or `cProfile` (`python`), list hottest functions with locations, and compute the Amdahl ceiling. |
 | `bridge <unit>` | Scaffold `blood/<unit>/` with `package.blood`, `blood-anything.json`, `src/port.blood`, and `cases/`. |
-| `record <unit> --cases <file>` | Write `cases/cases.jsonl`; with `--cmd`, execute the original and capture stdout + exit code. |
-| `cases <unit>` | Summarize recorded cases; `--stats` shows input shapes, `--minimize` flags duplicate `(input, args)`. |
+| `record <unit> [--cases <file>] --cmd <cmd>` | Write `cases/cases.jsonl`, capture stdout + exit code from the original, and merge a deterministic edge-case suite (`--no-edge-cases` disables; `--cmd` alone works). Writes `recorded-from.json` provenance. |
+| `cases <unit>` | Summarize recorded cases; `--stats` shows input/output shapes and sources, `--minimize [--write]` detects/dedupes exact duplicate `(input, args)` while keeping conflicting outputs visible. |
 | `build <unit>` | Run real `blood build <entry> -o <binary>` and record compiler version + source SHA-256 in `target/build.json`. |
-| `diff <unit>` | Replay recorded cases against the compiled Blood binary; exact stdout and exit code match. |
-| `drift <unit>` | Re-run `original_cmd` on every recorded case and fail if any original answer changed. |
-| `shadow <unit>` | Run the original command and compiled port side by side; writes `shadow-report.{json,md}`. |
-| `fuzz <unit>` | Generate deterministic UTF-8 inputs (`--iterations`, `--seed`) and compare original vs port. |
+| `diff <unit>` | Replay recorded cases against the compiled Blood binary; exact stdout and exit code match, mismatches grouped by cause with first-diff location (`--all` lists every failure). Writes `.blood-anything/last-diff.json`. |
+| `drift <unit>` | Re-run `original_cmd` on every recorded case and fail if any original answer changed or recording provenance is tampered/invalid. |
+| `shadow <unit>` | Run the original command and compiled port side by side; writes `shadow-report.{json,md}` with mismatch groups. |
+| `fuzz <unit>` | Differential-fuzz with semantic generators (unicode, JSON, shell, numeric edge cases, mutations; `--iterations`, `--seed`); `--keep` appends failing inputs as `source=fuzz` regression cases. |
 | `bench <unit>` | Time recorded cases against the compiled port (and original when available). |
-| `confidence <unit>` *(alias: `coverage`)* | Score verification evidence and list edge cases not yet covered. |
-| `obligations` | List every unit under `blood/` and remaining blockers (`--check` exits non-zero if blocked). |
-| `gate <unit>` | Run all definition-of-done checks (PASS/FAIL, exit non-zero on failure). |
-| `selftest` | Plant broken ports in a scratch directory and prove static/drift/obligation checks catch them. |
+| `confidence <unit>` *(alias: `coverage`)* | Score verification evidence, recording integrity, literal cleanliness, gate receipt, and list what is not covered. |
+| `obligations` | List every unit under `blood/` and remaining blockers including provenance, literals, and gate receipt (`--check` exits non-zero if blocked). |
+| `gate <unit>` | Run all definition-of-done checks (PASS/FAIL, exit non-zero on failure) and write `.blood-anything/last-gate.json`. |
+| `selftest` | Plant broken ports/recordings in a scratch directory and prove static, provenance, diff, literal, minimization, drift, and obligation checks catch them. |
 | `log` | Print the append-only audit trail from `blood/audit.jsonl`. |
 | `report <unit>` | Run `gate` and write `blood/<unit>/REPORT.md`. |
 | `package <unit>` | Create `blood/<unit>/dist/<unit>/` with binary, README, and SHA-256 checksums. Never publishes. |
@@ -230,6 +237,7 @@ TypeScript / JavaScript · Python · C · Go · Ruby · Java · Kotlin · PHP ·
 | `mcp` | Serve workflow tools over stdio using MCP JSON-RPC 2.0. |
 
 Common flags: `--json`, `--cwd <dir>`, `-h`/`--help`, `-V`/`--version`.
+Command flags: `--all` (diff), `--no-edge-cases` (record), `--keep` (fuzz), `--write` (cases --minimize or setup), `--stats`/`--minimize` (cases), `--iterations`/`--seed`/`--target`/`--cmd`/`--check`.
 
 </details>
 
@@ -240,14 +248,16 @@ blood/<unit>/
 ├── package.blood              # real Blood package manifest (entry <pkg>.main)
 ├── blood-anything.json        # workflow manifest (schema 1)
 ├── src/port.blood             # Blood source; <pkg>.port reads stdin -> stdout
-├── cases/cases.jsonl          # recorded inputs, expected stdout, exit code
+├── cases/cases.jsonl          # recorded inputs, expected stdout, exit code, source tag
+├── recorded-from.json         # recording provenance: case digest + source tree fingerprint
+├── .blood-anything/           # local receipts: last-gate.json, last-diff.json
 ├── target/                    # Blood build output (gitignored)
 ├── dist/                      # package output (gitignored)
 ├── REPORT.md                  # written by `report`
 └── shadow-report.{json,md}    # written by `shadow`
 ```
 
-Workspace audit trail: `blood/audit.jsonl` (append-only JSONL written by workflow commands).
+Workspace audit trail: `blood/audit.jsonl` (append-only JSONL written by workflow commands). Local receipts live under `blood/<unit>/.blood-anything/` and are not part of the source fingerprint.
 
 ## What `gate` verifies
 
@@ -255,21 +265,23 @@ Workspace audit trail: `blood/audit.jsonl` (append-only JSONL written by workflo
 | --- | --- |
 | `manifest` | `blood-anything.json` is readable and valid. |
 | `no_unsafe` | Non-empty source, zero `unsafe` keywords in code (comments/strings ignored), balanced delimiters. |
+| `cases` | At least one recorded case exists with an expected output. |
+| `recording` | `recorded-from.json` verifies the case digest, original command, and original source fingerprint (tampered/stale/missing/invalid fails). |
+| `literals` | Port source does not embed recorded expected outputs as answer-table literals (excuse with `// recorded-literal: <reason>`). |
 | `compiler` | Blood compiler found (`BLOOD_BIN`, `blood`, or `bloodc`). |
 | `blood_check` | `blood check` succeeds in the unit directory. |
 | `blood_build` | `blood build <entry> -o <binary>` succeeds and produces the binary. |
-| `cases` | At least one recorded case exists with an expected output. |
 | `replay` | Every recorded case matches compiled stdout and exit code. |
 | `blood_tests` | If tests exist, `blood test` passes (skipped when none exist). |
-| `differential` | When `original_cmd` is set, fresh generated inputs match the original (skipped otherwise). |
+| `differential` | When `original_cmd` is set, held-out fresh mutations/perturbations match the original (skipped otherwise). |
 
-A missing compiler is a hard failure for build checks — there is no simulated or fake pass mode.
+A missing compiler is a hard failure for build checks — there is no simulated or fake pass mode. `gate` writes a JSON receipt to `.blood-anything/last-gate.json`; `confidence` and `obligations` treat a missing, stale, or failed receipt as a blocker.
 
 ## MCP server
 
 `blood-anything mcp` speaks MCP over stdio and exposes:
 
-`blood_doctor` · `blood_analyze` · `blood_worth_it` · `blood_bridge` · `blood_record` · `blood_cases` · `blood_build` · `blood_diff` · `blood_drift` · `blood_shadow` · `blood_fuzz` · `blood_bench` · `blood_confidence` · `blood_obligations` · `blood_gate` · `blood_report` · `blood_map` · `blood_log`
+`blood_doctor` · `blood_analyze` · `blood_worth_it` · `blood_profile` · `blood_bridge` · `blood_record` · `blood_cases` · `blood_build` · `blood_diff` · `blood_drift` · `blood_shadow` · `blood_fuzz` · `blood_bench` · `blood_confidence` · `blood_obligations` · `blood_gate` · `blood_report` · `blood_map` · `blood_log` · `blood_selftest`
 
 Run `blood-anything setup --write` to merge the server entry into `.mcp.json`.
 

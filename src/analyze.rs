@@ -1,11 +1,20 @@
 use crate::fs_util::{collect_files, count_lines};
 use crate::json::Json;
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fs;
 use std::path::Path;
 
 const MAX_SCAN_FILES: usize = 20_000;
 const MAX_PLAN_ITEMS: usize = 25;
+
+#[derive(Debug, Clone)]
+pub struct RiskHit {
+    pub kind: &'static str,
+    pub severity: &'static str,
+    pub line: usize,
+    pub evidence: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct UnitCandidate {
@@ -15,6 +24,10 @@ pub struct UnitCandidate {
     pub lines: usize,
     pub effects: Vec<&'static str>,
     pub priority: &'static str,
+    pub imports: Vec<String>,
+    pub imported_by: usize,
+    pub risks: Vec<RiskHit>,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone)]
@@ -26,6 +39,8 @@ pub struct AnalysisReport {
     pub plan: Vec<UnitCandidate>,
     pub scanned_files: usize,
     pub truncated: bool,
+    pub internal_dependencies: usize,
+    pub risk_count: usize,
 }
 
 fn detect_language(path: &Path) -> Option<&'static str> {
@@ -150,12 +165,192 @@ fn infer_effects(content: &str) -> Vec<&'static str> {
     effects
 }
 
-fn priority_for(lines: usize, effects: &[&'static str]) -> &'static str {
+struct RiskPattern {
+    kind: &'static str,
+    severity: &'static str,
+    needles: &'static [&'static str],
+}
+
+const RISK_PATTERNS: &[RiskPattern] = &[
+    RiskPattern {
+        kind: "dynamic-code",
+        severity: "high",
+        needles: &[
+            "eval(",
+            "exec(",
+            "new Function",
+            "Function(",
+            "child_process",
+            "subprocess",
+            "os.system",
+            "os.popen",
+            "invoke-expression",
+        ],
+    },
+    RiskPattern {
+        kind: "concurrency",
+        severity: "high",
+        needles: &[
+            "thread::spawn",
+            "std::thread",
+            "threading",
+            "multiprocessing",
+            "asyncio",
+            "new worker(",
+            "worker(",
+            "goroutine",
+            "go func",
+            "pthread",
+            "arc<mutex",
+            "task.run(",
+        ],
+    },
+    RiskPattern {
+        kind: "native-ffi",
+        severity: "high",
+        needles: &[
+            "ctypes",
+            "cffi",
+            "napi",
+            "neon",
+            "cgo",
+            "extern \"c\"",
+            "dlopen",
+            "libloading",
+            "dllimport",
+        ],
+    },
+    RiskPattern {
+        kind: "reflection",
+        severity: "medium",
+        needles: &[
+            "reflect.",
+            "proxy(",
+            "getattr(",
+            "setattr(",
+            "globals(",
+            "locals(",
+            "class.forname",
+            "methodinfo",
+            "invokemember",
+            "gettype(",
+        ],
+    },
+    RiskPattern {
+        kind: "clock-random",
+        severity: "medium",
+        needles: &[
+            "date.now",
+            "new date",
+            "math.random",
+            "time.time",
+            "datetime.now",
+            "random.",
+            "get-random",
+            "systemtime::now",
+            "instant::now",
+            "rand::",
+        ],
+    },
+    RiskPattern {
+        kind: "shared-state",
+        severity: "low",
+        needles: &[
+            "global ",
+            "nonlocal ",
+            "static mut",
+            "thread_local",
+            "globalthis",
+            "window.",
+        ],
+    },
+    RiskPattern {
+        kind: "regex",
+        severity: "low",
+        needles: &[
+            "regexp",
+            "re.compile",
+            "re.match",
+            "re.search",
+            "regex::",
+            "preg_match",
+            "pattern.compile",
+        ],
+    },
+    RiskPattern {
+        kind: "number-semantics",
+        severity: "low",
+        needles: &[
+            "parseint(",
+            "parsefloat(",
+            "math.floor",
+            "bigint",
+            ">>>",
+            "wrapping_",
+            "checked_",
+        ],
+    },
+    RiskPattern {
+        kind: "string-offsets",
+        severity: "low",
+        needles: &[
+            "charat(",
+            "charcodeat(",
+            "substring(",
+            "substr(",
+            "slice(",
+            "code_point",
+        ],
+    },
+];
+
+fn detect_risks(content: &str) -> Vec<RiskHit> {
+    let mut hits = Vec::new();
+    let mut seen: BTreeSet<&'static str> = BTreeSet::new();
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//")
+            || trimmed.starts_with('#')
+            || trimmed.starts_with('*')
+            || trimmed.starts_with("/*")
+        {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        for pattern in RISK_PATTERNS {
+            if seen.contains(pattern.kind) {
+                continue;
+            }
+            if let Some(hit) = pattern
+                .needles
+                .iter()
+                .find(|needle| lower.contains(**needle))
+            {
+                seen.insert(pattern.kind);
+                let preview: String = trimmed.chars().take(96).collect();
+                hits.push(RiskHit {
+                    kind: pattern.kind,
+                    severity: pattern.severity,
+                    line: idx + 1,
+                    evidence: format!("`{hit}` in `{preview}`"),
+                });
+            }
+        }
+    }
+    hits
+}
+
+fn priority_for(
+    lines: usize,
+    effects: &[&'static str],
+    imports: &[String],
+    risk_weight: usize,
+) -> &'static str {
     let pure = effects.len() == 1 && effects[0] == "Pure";
     let leaf = lines > 0 && lines <= 250;
-    if pure && leaf {
+    if pure && leaf && imports.is_empty() && risk_weight <= 1 {
         "P1-leaf-pure"
-    } else if lines <= 350 {
+    } else if lines <= 350 && imports.len() <= 2 && risk_weight <= 3 {
         "P2-bounded"
     } else {
         "P3-split-first"
@@ -185,6 +380,259 @@ fn slug_for(rel: &str) -> String {
     }
 }
 
+fn parent_dir(rel: &str) -> &str {
+    match rel.rsplit_once('/') {
+        Some((dir, _)) => dir,
+        None => "",
+    }
+}
+
+fn normalize_rel(base: &str, spec: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in base.split('/').chain(spec.split('/')) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+/// Extract local import specifiers with lightweight, comment-skipping scans.
+fn extract_import_specs(lang: &str, content: &str) -> Vec<String> {
+    let mut specs = Vec::new();
+    let mut in_block_comment = false;
+    for line in content.lines() {
+        let mut trimmed = line.trim();
+        if in_block_comment {
+            if let Some(pos) = trimmed.find("*/") {
+                in_block_comment = false;
+                trimmed = trimmed[pos + 2..].trim();
+            } else {
+                continue;
+            }
+        }
+        if trimmed.starts_with("/*") {
+            if !trimmed.contains("*/") {
+                in_block_comment = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with("//") || trimmed.starts_with('#') && lang != "Python" {
+            // C/PHP include lines start with #, so only drop comment-like # lines when not C.
+            if !(lang == "C" || lang == "C++" || lang == "PHP") || trimmed.starts_with("//") {
+                continue;
+            }
+        }
+        match lang {
+            "TypeScript" | "JavaScript" => {
+                let relevant = trimmed.starts_with("import")
+                    || trimmed.starts_with("export")
+                    || trimmed.contains("require(")
+                    || trimmed.contains("import(");
+                if relevant {
+                    for quoted in quoted_strings(trimmed) {
+                        if quoted.starts_with('.') || quoted.starts_with('/') {
+                            specs.push(quoted);
+                        }
+                    }
+                }
+            }
+            "Python" => {
+                if let Some(rest) = trimmed.strip_prefix("from ") {
+                    if let Some((module, _)) = rest.split_once(" import") {
+                        let module = module.trim();
+                        if !module.is_empty() {
+                            specs.push(module.to_string());
+                        }
+                    }
+                } else if let Some(rest) = trimmed.strip_prefix("import ") {
+                    for part in rest.split(',') {
+                        let module = part.split_whitespace().next().unwrap_or("").trim();
+                        if !module.is_empty() {
+                            specs.push(module.to_string());
+                        }
+                    }
+                }
+            }
+            "C" | "C++" => {
+                if trimmed.starts_with("#include") {
+                    for quoted in quoted_strings(trimmed) {
+                        specs.push(quoted);
+                    }
+                }
+            }
+            "Ruby" => {
+                if trimmed.contains("require_relative") {
+                    for quoted in quoted_strings(trimmed) {
+                        specs.push(quoted);
+                    }
+                }
+            }
+            "Rust" => {
+                if let Some(rest) = trimmed.strip_prefix("mod ")
+                    && let Some(name) = rest.trim_end_matches(';').trim().split('{').next()
+                    && !name.is_empty()
+                {
+                    specs.push(format!("mod:{name}"));
+                }
+            }
+            "PHP" => {
+                if trimmed.contains("require") || trimmed.contains("include") {
+                    for quoted in quoted_strings(trimmed) {
+                        specs.push(quoted);
+                    }
+                }
+            }
+            "Go" => {
+                let starts_import = trimmed.starts_with("import ");
+                let looks_quoted = trimmed.starts_with('"') || trimmed.starts_with('_');
+                if starts_import || looks_quoted {
+                    for quoted in quoted_strings(trimmed) {
+                        specs.push(quoted);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if trimmed.starts_with("//") {
+            continue;
+        }
+    }
+    specs.sort();
+    specs.dedup();
+    specs
+}
+
+fn quoted_strings(line: &str) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        let ch = chars[idx];
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            idx += 1;
+            let mut value = String::new();
+            while idx < chars.len() && chars[idx] != quote {
+                if chars[idx] == '\\' && idx + 1 < chars.len() {
+                    idx += 1;
+                    value.push(chars[idx]);
+                } else {
+                    value.push(chars[idx]);
+                }
+                idx += 1;
+            }
+            if idx < chars.len() {
+                idx += 1;
+            }
+            out.push(value);
+        } else {
+            idx += 1;
+        }
+    }
+    out
+}
+
+fn resolve_specifier(rel: &str, lang: &str, spec: &str, known: &BTreeSet<String>) -> Vec<String> {
+    let mut targets = Vec::new();
+    let mut push_if_known = |candidate: String| {
+        if known.contains(&candidate) {
+            targets.push(candidate);
+        }
+    };
+    match lang {
+        "TypeScript" | "JavaScript" => {
+            let base = normalize_rel(parent_dir(rel), spec);
+            let exts = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
+            push_if_known(base.clone());
+            for ext in exts {
+                push_if_known(format!("{base}{ext}"));
+                push_if_known(format!("{base}/index{ext}"));
+            }
+            // Handle imports written with explicit extension omitted by replacing.
+            if let Some(stem) = base.rsplit_once('.').map(|(s, _)| s.to_string()) {
+                for ext in exts {
+                    push_if_known(format!("{stem}{ext}"));
+                }
+            }
+        }
+        "Python" => {
+            let leading_dots = spec.chars().take_while(|c| *c == '.').count();
+            let rest = spec.trim_start_matches('.');
+            let mut base = parent_dir(rel).to_string();
+            for _ in 0..leading_dots.saturating_sub(1) {
+                base = parent_dir(&base).to_string();
+            }
+            let module_path = rest.replace('.', "/");
+            let joined = normalize_rel(&base, &module_path);
+            if !joined.is_empty() {
+                push_if_known(format!("{joined}.py"));
+                push_if_known(format!("{joined}/__init__.py"));
+            }
+            if leading_dots == 0 {
+                // `from pkg import name` where name is a submodule.
+                push_if_known(format!("{module_path}.py"));
+            }
+        }
+        "C" | "C++" => {
+            let base = normalize_rel(parent_dir(rel), spec);
+            push_if_known(base.clone());
+            if !base.starts_with('/') {
+                push_if_known(format!("{base}.h"));
+                push_if_known(format!("{base}.hpp"));
+            }
+        }
+        "Ruby" => {
+            let base = normalize_rel(parent_dir(rel), spec);
+            push_if_known(base.clone());
+            push_if_known(format!("{base}.rb"));
+        }
+        "Rust" => {
+            if let Some(name) = spec.strip_prefix("mod:") {
+                let base = normalize_rel(parent_dir(rel), name);
+                push_if_known(format!("{base}.rs"));
+                push_if_known(format!("{base}/mod.rs"));
+                if rel.starts_with("src/") {
+                    push_if_known(format!("src/{base}.rs"));
+                    push_if_known(format!("src/{base}/mod.rs"));
+                }
+            }
+        }
+        "PHP" => {
+            let base = normalize_rel(parent_dir(rel), spec);
+            push_if_known(base.clone());
+            push_if_known(format!("{base}.php"));
+        }
+        "Go" => {
+            let suffix = format!("{spec}/");
+            for candidate in known {
+                if candidate.ends_with(&format!("{spec}.go"))
+                    || candidate.contains(&suffix) && candidate.starts_with(spec)
+                {
+                    targets.push(candidate.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
+struct Scanned {
+    rel: String,
+    lang: &'static str,
+    lines: usize,
+    effects: Vec<&'static str>,
+    imports_raw: Vec<String>,
+    risks: Vec<RiskHit>,
+}
+
 pub fn analyze_repo(root: &Path) -> Result<AnalysisReport, String> {
     if !root.exists() {
         return Err(format!("path does not exist: {}", root.display()));
@@ -201,7 +649,7 @@ pub fn analyze_repo(root: &Path) -> Result<AnalysisReport, String> {
     let mut languages: BTreeMap<String, usize> = BTreeMap::new();
     let mut total_files = 0usize;
     let mut total_lines = 0usize;
-    let mut candidates = Vec::new();
+    let mut scanned: Vec<Scanned> = Vec::new();
 
     for path in files {
         let Some(lang) = detect_language(&path) else {
@@ -225,24 +673,179 @@ pub fn analyze_repo(root: &Path) -> Result<AnalysisReport, String> {
             };
             let content = fs::read_to_string(&path).unwrap_or_default();
             let effects = infer_effects(&content);
-            let priority = priority_for(lines, &effects);
-            candidates.push(UnitCandidate {
-                unit: slug_for(&rel),
-                path: rel,
-                language: lang.to_string(),
+            let imports_raw = extract_import_specs(lang, &content);
+            let risks = detect_risks(&content);
+            scanned.push(Scanned {
+                rel,
+                lang,
                 lines,
                 effects,
-                priority,
+                imports_raw,
+                risks,
             });
         }
     }
 
-    candidates.sort_by(|a, b| {
-        a.priority
-            .cmp(b.priority)
-            .then_with(|| a.lines.cmp(&b.lines))
-            .then_with(|| a.path.cmp(&b.path))
-    });
+    let known: BTreeSet<String> = scanned.iter().map(|item| item.rel.clone()).collect();
+    let mut candidates: Vec<UnitCandidate> = Vec::with_capacity(scanned.len());
+    let mut imported_by: BTreeMap<String, usize> = BTreeMap::new();
+    let mut internal_dependencies = 0usize;
+    let mut risk_count = 0usize;
+    for item in &scanned {
+        let mut imports: Vec<String> = Vec::new();
+        for spec in &item.imports_raw {
+            for target in resolve_specifier(&item.rel, item.lang, spec, &known) {
+                if target != item.rel {
+                    imports.push(target);
+                }
+            }
+        }
+        imports.sort();
+        imports.dedup();
+        for target in &imports {
+            *imported_by.entry(target.clone()).or_insert(0) += 1;
+            internal_dependencies += 1;
+        }
+        risk_count += item.risks.len();
+        let risk_weight: usize = item
+            .risks
+            .iter()
+            .map(|risk| match risk.severity {
+                "high" => 3,
+                "medium" => 2,
+                _ => 1,
+            })
+            .sum();
+        let priority = priority_for(item.lines, &item.effects, &imports, risk_weight);
+        let effects = item.effects.join(", ");
+        let risks_summary = if item.risks.is_empty() {
+            "no listed risks".to_string()
+        } else {
+            format!(
+                "risks: {}",
+                item.risks
+                    .iter()
+                    .map(|risk| risk.kind)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let reason = format!(
+            "{effects}; {} internal dep(s); {risks_summary}",
+            imports.len()
+        );
+        candidates.push(UnitCandidate {
+            unit: slug_for(&item.rel),
+            path: item.rel.clone(),
+            language: item.lang.to_string(),
+            lines: item.lines,
+            effects: item.effects.clone(),
+            priority,
+            imports,
+            imported_by: 0,
+            risks: item.risks.clone(),
+            reason,
+        });
+    }
+    for candidate in &mut candidates {
+        candidate.imported_by = imported_by.get(&candidate.path).copied().unwrap_or(0);
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+    struct PlanKey {
+        priority: u8,
+        deps: usize,
+        risk: usize,
+        lines: usize,
+        path: String,
+        index: usize,
+    }
+    let priority_rank = |p: &str| -> u8 {
+        match p {
+            "P1-leaf-pure" => 0,
+            "P2-bounded" => 1,
+            _ => 2,
+        }
+    };
+    let risk_score = |candidate: &UnitCandidate| -> usize {
+        candidate
+            .risks
+            .iter()
+            .map(|risk| match risk.severity {
+                "high" => 3,
+                "medium" => 2,
+                _ => 1,
+            })
+            .sum()
+    };
+    let n = candidates.len();
+    let keys: Vec<PlanKey> = candidates
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| PlanKey {
+            priority: priority_rank(candidate.priority),
+            deps: candidate.imports.len(),
+            risk: risk_score(candidate),
+            lines: candidate.lines,
+            path: candidate.path.clone(),
+            index,
+        })
+        .collect();
+    let path_index: BTreeMap<String, usize> = candidates
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| (candidate.path.clone(), index))
+        .collect();
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut indegree: Vec<usize> = vec![0; n];
+    for (index, candidate) in candidates.iter().enumerate() {
+        let mut deps: BTreeSet<usize> = BTreeSet::new();
+        for dep in &candidate.imports {
+            if let Some(&dep_index) = path_index.get(dep)
+                && dep_index != index
+            {
+                deps.insert(dep_index);
+            }
+        }
+        for dep_index in deps {
+            dependents[dep_index].push(index);
+            indegree[index] += 1;
+        }
+    }
+    // Kahn's algorithm: always pick the highest-ranked candidate whose internal
+    // dependencies are already scheduled, so leaves genuinely come first while
+    // priority/risk/lines still break ties among ready files.
+    let mut heap: BinaryHeap<Reverse<PlanKey>> = BinaryHeap::new();
+    for (index, key) in keys.iter().enumerate() {
+        if indegree[index] == 0 {
+            heap.push(Reverse(key.clone()));
+        }
+    }
+    let mut slots: Vec<Option<UnitCandidate>> = candidates.into_iter().map(Some).collect();
+    let mut ordered: Vec<UnitCandidate> = Vec::with_capacity(n);
+    while let Some(Reverse(key)) = heap.pop() {
+        if let Some(candidate) = slots[key.index].take() {
+            ordered.push(candidate);
+            for &dependent in &dependents[key.index] {
+                indegree[dependent] = indegree[dependent].saturating_sub(1);
+                if indegree[dependent] == 0 {
+                    heap.push(Reverse(keys[dependent].clone()));
+                }
+            }
+        }
+    }
+    if ordered.len() < n {
+        // Dependency cycles cannot be topologically ordered; append the rest in
+        // rank order so the plan stays deterministic and complete.
+        let mut remaining: Vec<usize> = (0..n).filter(|&i| slots[i].is_some()).collect();
+        remaining.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
+        for index in remaining {
+            if let Some(candidate) = slots[index].take() {
+                ordered.push(candidate);
+            }
+        }
+    }
+    let mut candidates = ordered;
     candidates.truncate(MAX_PLAN_ITEMS);
 
     Ok(AnalysisReport {
@@ -253,6 +856,8 @@ pub fn analyze_repo(root: &Path) -> Result<AnalysisReport, String> {
         plan: candidates,
         scanned_files,
         truncated,
+        internal_dependencies,
+        risk_count,
     })
 }
 
@@ -270,20 +875,46 @@ pub fn format_analysis_human(report: &AnalysisReport) -> String {
         }
     }
 
-    out.push_str("\nRanked Blood migration plan (suggested effects):\n");
+    out.push_str(&format!(
+        "\nInternal dependency edges: {}  Risk flags: {}\n",
+        report.internal_dependencies, report.risk_count
+    ));
+    out.push_str("\nRanked Blood migration plan (leaves first; risks with file:line):\n");
     if report.plan.is_empty() {
         out.push_str("  (no migration candidates found)\n");
     } else {
         for (idx, item) in report.plan.iter().enumerate() {
             let effects = item.effects.join(", ");
             out.push_str(&format!(
-                "  {}. [{}] {} ({}, {} lines) needs [{}]\n     -> blood-anything bridge {} --cmd '<original command>'\n",
+                "  {}. [{}] {} ({}, {} lines) needs [{}]\n     reason: {}\n",
                 idx + 1,
                 item.priority,
                 item.path,
                 item.language,
                 item.lines,
                 effects,
+                item.reason
+            ));
+            if !item.imports.is_empty() {
+                out.push_str(&format!(
+                    "     internal deps: {}\n",
+                    item.imports.join(", ")
+                ));
+            }
+            if item.imported_by > 0 {
+                out.push_str(&format!(
+                    "     used by {} other scanned file(s)\n",
+                    item.imported_by
+                ));
+            }
+            for risk in &item.risks {
+                out.push_str(&format!(
+                    "     risk [{}] {}:{} {}\n",
+                    risk.severity, item.path, risk.line, risk.evidence
+                ));
+            }
+            out.push_str(&format!(
+                "     -> blood-anything bridge {} --cmd '<original command>'\n",
                 item.unit
             ));
         }
@@ -310,6 +941,22 @@ pub fn format_analysis_json(report: &AnalysisReport) -> String {
             .plan
             .iter()
             .map(|item| {
+                let risks = Json::Array(
+                    item.risks
+                        .iter()
+                        .map(|risk| {
+                            Json::object(vec![
+                                ("kind", Json::string(risk.kind)),
+                                ("severity", Json::string(risk.severity)),
+                                (
+                                    "line",
+                                    Json::Int(i64::try_from(risk.line).unwrap_or(i64::MAX)),
+                                ),
+                                ("evidence", Json::string(&risk.evidence)),
+                            ])
+                        })
+                        .collect(),
+                );
                 Json::object(vec![
                     ("unit", Json::string(&item.unit)),
                     ("path", Json::string(&item.path)),
@@ -328,6 +975,16 @@ pub fn format_analysis_json(report: &AnalysisReport) -> String {
                                 .collect(),
                         ),
                     ),
+                    (
+                        "imports",
+                        Json::Array(item.imports.iter().map(Json::string).collect()),
+                    ),
+                    (
+                        "imported_by",
+                        Json::Int(i64::try_from(item.imported_by).unwrap_or(i64::MAX)),
+                    ),
+                    ("risks", risks),
+                    ("reason", Json::string(&item.reason)),
                 ])
             })
             .collect(),
@@ -348,6 +1005,14 @@ pub fn format_analysis_json(report: &AnalysisReport) -> String {
             Json::Int(i64::try_from(report.scanned_files).unwrap_or(i64::MAX)),
         ),
         ("truncated", Json::Bool(report.truncated)),
+        (
+            "internal_dependencies",
+            Json::Int(i64::try_from(report.internal_dependencies).unwrap_or(i64::MAX)),
+        ),
+        (
+            "risk_count",
+            Json::Int(i64::try_from(report.risk_count).unwrap_or(i64::MAX)),
+        ),
         ("languages", languages),
         ("plan", plan),
     ])
@@ -359,14 +1024,19 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    #[test]
-    fn analyzes_temp_repo_and_detects_effects() {
+    fn temp_repo(prefix: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("blood-anything-analyze-{nanos}"));
+        let dir = std::env::temp_dir().join(format!("blood-anything-analyze-{prefix}-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn analyzes_temp_repo_and_detects_effects() {
+        let dir = temp_repo("effects");
         fs::write(
             dir.join("pure.ts"),
             "export const add = (a: number, b: number) => a + b;\n",
@@ -405,13 +1075,46 @@ mod tests {
     }
 
     #[test]
+    fn orders_dependencies_before_dependents_even_if_leaf_ranks_lower() {
+        let dir = temp_repo("topo");
+        fs::write(
+            dir.join("big.ts"),
+            "export function add(a: number, b: number) { return a + b; }\n",
+        )
+        .unwrap();
+        // Pad big.ts past the P1 line threshold while keeping it pure.
+        let padding = "export const x = 1;\n".repeat(400);
+        fs::write(
+            dir.join("big.ts"),
+            format!(
+                "{}{padding}",
+                "export function add(a: number, b: number) { return a + b; }\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("main.ts"),
+            "import { add } from './big';\nexport function run() { return add(1, 2); }\n",
+        )
+        .unwrap();
+        let report = analyze_repo(&dir).unwrap();
+        let big = report.plan.iter().position(|c| c.path == "big.ts").unwrap();
+        let main = report
+            .plan
+            .iter()
+            .position(|c| c.path == "main.ts")
+            .unwrap();
+        assert!(
+            big < main,
+            "dependency must precede dependent: {:?}",
+            report.plan.iter().map(|c| &c.path).collect::<Vec<_>>()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn analyzes_single_file() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("blood-anything-single-{nanos}"));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = temp_repo("single");
         let file = dir.join("only.js");
         fs::write(&file, "console.log('hi')\n").unwrap();
         let report = analyze_repo(&file).unwrap();
@@ -419,6 +1122,40 @@ mod tests {
         assert_eq!(report.plan.len(), 1);
         assert_eq!(report.plan[0].path, "only.js");
         assert_eq!(report.plan[0].effects, vec!["Console"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ranks_internal_dependencies_and_flags_risks() {
+        let dir = temp_repo("deps");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("src/util.ts"),
+            "export function add(a: number, b: number) { return a + b; }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/main.ts"),
+            "import { add } from './util';\nexport function run() { return add(1, Math.random()); }\n",
+        )
+        .unwrap();
+        let report = analyze_repo(&dir).unwrap();
+        assert_eq!(report.plan.len(), 2);
+        assert_eq!(report.plan[0].path, "src/util.ts");
+        let main = report
+            .plan
+            .iter()
+            .find(|item| item.path == "src/main.ts")
+            .unwrap();
+        assert_eq!(main.imports, vec!["src/util.ts".to_string()]);
+        assert!(main.risks.iter().any(|risk| risk.kind == "clock-random"));
+        let util = report
+            .plan
+            .iter()
+            .find(|item| item.path == "src/util.ts")
+            .unwrap();
+        assert_eq!(util.imported_by, 1);
+        assert_eq!(report.internal_dependencies, 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,119 +1,237 @@
 <p align="center">
-  <img src="./assets/logo.png" alt="blood-anything logo" width="480" />
+  <img src="./assets/banner.png" alt="blood-anything" width="440">
 </p>
 
-# blood-anything
+<h1 align="center">Blood Anything</h1>
 
-Rewrite TypeScript/JavaScript, Python, C, Go, Ruby, Java, Kotlin, PHP, C#, Swift,
-Rust or PowerShell apps in [Blood](https://github.com/anomalyco/blood), one
-verified piece at a time.
+<p align="center"><b>Check a Blood port against the program it replaces.</b></p>
 
-`blood-anything` is a single-binary Rust CLI (and matching npm package) with
-**zero external Cargo or npm runtime dependencies**. It drives the real Blood
-compiler, records the original program's behavior, and checks the compiled
-Blood port against those recordings and against fresh differential inputs.
+<p align="center">
+  <a href="https://crates.io/crates/blood-anything"><img src="https://img.shields.io/crates/v/blood-anything?style=flat&colorA=111111&colorB=c41224&label=crates.io" alt="crates.io version"></a>
+  <a href="https://www.npmjs.com/package/blood-anything"><img src="https://img.shields.io/npm/v/blood-anything?style=flat&colorA=111111&colorB=c41224&label=npm" alt="npm version"></a>
+  <a href="https://github.com/agnogad/blood-anything/stargazers"><img src="https://img.shields.io/github/stars/agnogad/blood-anything?style=flat&colorA=111111&colorB=c41224&label=stars" alt="GitHub stars"></a>
+  <a href="#license"><img src="https://img.shields.io/badge/license-MIT-111111?style=flat&colorA=111111&colorB=c41224" alt="MIT license"></a>
+  <a href="src"><img src="https://img.shields.io/badge/zero_deps-Rust-c41224?style=flat&colorA=111111&colorB=c41224" alt="Zero-dependency Rust"></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/target-Blood_0.0.19+-c41224?style=flat&colorA=111111&colorB=c41224" alt="Blood 0.0.19+"></a>
+</p>
 
-```text
-analyze -> bridge -> record -> port src/port.blood -> build -> diff -> shadow -> gate -> report
-```
+**Blood Anything** records what a program does, compiles your [Blood](https://github.com/anomalyco/blood) port with the real `blood` compiler, replays the exact same inputs, and shows you where the two differ. Run it locally with or without a coding agent. Zero external Cargo or npm dependencies, no account, and no telemetry.
 
-## Requirements
+<table>
+<tr>
+<td width="33%" valign="top">
+<b>Zero-dep CLI</b><br>
+One native Rust binary (plus matching npm launcher). Analyze, record, build, replay, diff, fuzz, shadow, and gate every slice.<br>
+<a href="#install">Install</a>
+</td>
+<td width="33%" valign="top">
+<b>Blood-native ports</b><br>
+Scaffolds real <code>package.blood</code> units with <code>needs</code>/<code>fails</code> effect signatures, <code>provide</code> mock-service hints, and <code>std.Tape</code> property tests.<br>
+<a href="#why-blood">Why Blood</a>
+</td>
+<td width="33%" valign="top">
+<b>18-tool MCP server</b><br>
+Connect Claude Code, Codex, or any MCP client over stdio JSON-RPC 2.0 with <code>blood-anything setup --write</code>.<br>
+<a href="#mcp-server">MCP setup</a>
+</td>
+</tr>
+</table>
 
-- [Blood compiler](https://github.com/anomalyco/blood) `0.0.19` or newer
-- [Clang](https://clang.llvm.org/) 16 or newer for `blood build`
-- Node.js 18+ for the npm launcher and the built-in end-to-end demo
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#is-blood-worth-it">Is Blood worth it?</a> ·
+  <a href="#try-it">Try it</a> ·
+  <a href="#why-blood">Why Blood</a> ·
+  <a href="#commands">Commands</a> ·
+  <a href="#what-gate-verifies">Gate</a> ·
+  <a href="#mcp-server">MCP</a> ·
+  <a href="#security-and-privacy">Privacy</a>
+</p>
 
-Install the Blood toolchain:
-
-```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-sh install.sh
-export PATH="$HOME/.blood/bin:$PATH"
-```
-
-If Blood is installed elsewhere, set `BLOOD_BIN` to the compiler executable and
-verify the setup with `blood-anything doctor`.
+---
 
 ## Install
 
-### Cargo
+### Requirements
+
+- [Blood compiler](https://github.com/anomalyco/blood) `0.0.19` or newer
+- [Clang](https://clang.llvm.org/) `16` or newer (required by `blood build`)
+- Node.js `18+` for the npm launcher and built-in end-to-end demo
 
 ```sh
+# 1. Install the Blood toolchain
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
+export PATH="$HOME/.blood/bin:$PATH"
+
+# 2. Install blood-anything (Cargo or npm)
 cargo install --git https://github.com/agnogad/blood-anything
-# or, once published on crates.io
-cargo install blood-anything
+# or: npm install -g blood-anything
+
+# 3. Verify your setup and scan a repo
+blood-anything doctor
+blood-anything analyze .
 ```
 
-### npm
+If Blood is installed elsewhere, set `BLOOD_BIN` to the compiler executable. `analyze` scans source files (skipping build/cache directories), infers likely effects (`Pure`, `Fs`, `Net`, `Console`, `Error`), and ranks migration candidates without running your code or calling a model.
+
+## Is Blood worth it?
+
+Before porting anything, measure a real workload. `worth-it` runs it multiple times, reports median/min/max latency, and gives an honest conservative ceiling estimate.
 
 ```sh
-npm install -g blood-anything
+blood-anything worth-it . --cmd "node bench.mjs" --target 1.3
 ```
 
-The npm package installs the prebuilt binary for your platform as an optional
-dependency (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`,
-`win32-x64`) or uses the bundled binaries in the all-in-one release tarball.
-Linux binaries require glibc.
+```text
+# Is Blood worth it? Worth a closer look
 
-## Quick start
+Workload `node bench.mjs` ran 5x (median 142.30 ms, min 138.10 ms, max 149.40 ms, exit 0).
+Conservative ceiling estimate: 6.67x (target: 1.30x).
+Note: this is a heuristic ceiling, not a benchmark guarantee. Porting a pure hot path lands below the ceiling.
 
-Try the full loop with the real compiler and a Node.js original program:
+- Best first candidate: src/parser.ts (TypeScript, 184 lines, effects: Pure)
+```
+
+When a workload is already fast or dominated by OS spawn overhead, it tells you to **keep the original** unless you specifically want Blood's zero-`unsafe` guarantees, typed effects, or smaller WebAssembly builds.
+
+## Try it
+
+### Check the verifier itself
+
+Run `selftest` in any directory. It plants intentionally broken ports (`unsafe` blocks, unbalanced delimiters, drifted oracle outputs, incomplete units) in a scratch folder and verifies that `blood-anything` refuses every one of them:
 
 ```sh
+blood-anything selftest
+```
+
+### Run the full end-to-end loop
+
+```sh
+# Full analyze -> bridge -> record -> build -> diff -> shadow -> gate -> report demo
 blood-anything demo
 ```
 
-Then run the same workflow on your own repository:
+Or migrate one unit of your own repository step by step:
+
+```text
+analyze -> worth-it -> bridge -> record -> port src/port.blood -> build -> diff -> drift -> shadow -> fuzz -> gate -> report
+```
 
 ```sh
-# 1. Rank migration candidates and infer likely effects
-blood-anything analyze ./your-repo
-
-# 2. Scaffold a real Blood package under blood/<unit>/
+# 1. Scaffold a real Blood package under blood/greet/
 blood-anything bridge greet --cmd "node original.mjs" --effects Console
 
-# 3. Record inputs and capture expected outputs from the original command
+# 2. Record baseline inputs and capture expected stdout + exit codes
 cat > inputs.jsonl <<'JSONL'
 {"id":"empty","input":""}
 {"id":"world","input":"world"}
 JSONL
 blood-anything record greet --cases inputs.jsonl --cmd "node original.mjs"
 
-# 4. Replace the body of blood/greet/src/port.blood with your Blood port
+# 3. Inspect case distribution and what the recording missed
+blood-anything cases greet --stats --minimize
+blood-anything confidence greet
 
-# 5. Compile and verify
+# 4. Implement blood/greet/src/port.blood, then compile and verify
 blood-anything build greet
 blood-anything diff greet
+blood-anything drift greet
 blood-anything shadow greet
+blood-anything fuzz greet --iterations 50 --seed 42
 blood-anything gate greet --json
 blood-anything report greet
 ```
 
+**What a pass means.** `diff` compares exact stdout and exit codes against `cases/cases.jsonl`. `gate` enforces manifest validity, zero `unsafe`, balanced delimiters, real `blood check` / `blood build` / `blood test`, recorded replay, and differential fuzzing when `original_cmd` is set. Run `confidence <unit>` to see what edge cases (unicode, multiline, empty, whitespace, large payloads, error paths) were **not** exercised yet.
+
+## Where should I start?
+
+| Your question | First step |
+| --- | --- |
+| Is Blood worth it for my workload? | `blood-anything worth-it . --cmd "<workload>"` |
+| Which file should I port first? | `blood-anything analyze .` (ranked by size and purity) |
+| Did my recording miss edge cases? | `blood-anything cases <unit> --stats --minimize` and `blood-anything confidence <unit>` |
+| Did the original program change since recording? | `blood-anything drift <unit>` |
+| What still blocks cutover? | `blood-anything obligations --check` |
+| Can I trust the verifier itself? | `blood-anything selftest` |
+| What happened in previous runs? | `blood-anything log` (reads `blood/audit.jsonl`) |
+
+## Why Blood
+
+[Blood](https://github.com/anomalyco/blood) brings several advantages that fit incremental, verified migrations unusually well:
+
+- **Explicit capabilities (`needs` / `fails`)** — Functions declare every side effect and error type directly in their signature. `blood-anything bridge` maps inferred effects straight into real Blood service hints (`std.sys.Fs`, `std.sys.Net`, `std.sys.Clock`, `std.sys.Stdio`, `std.tasks.Tasks`).
+- **Trivial mocking with `provide`** — Swap live I/O for in-memory fakes in tests with zero frameworks:
+
+```rust
+fn page_size() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("page_size.txt") ?? ""
+    std.num.parse_u64(text.trim()) ?? 25
+}
+
+test "read the page size from a file" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("page_size.txt", "50\n")?
+        assert page_size() == 50
+    }
+}
+```
+
+- **Built-in property-based testing with shrinking** — Combine `blood-anything fuzz` with Blood's native `std.Tape` property tests:
+
+```rust
+test "pagination never loses rows" (seed: u64, mut random: std.Tape) {
+    let rows = random.pick(1000)
+    assert page_count(rows) * 25 >= rows
+}
+```
+
+- **Zero `unsafe`, no GC, no lifetime annotations** — Lexical ownership checked at compile time; `blood-anything gate` also rejects any `unsafe` token in ported source.
+- **Fast incremental checks** — `blood check` and `blood test` reuse definition-addressed results.
+- **Small WebAssembly & batteries included** — Built-in `@derive(std.Json, Eq, Show)`, `@derive(sql.Row)`, `@derive(http.Api)`, native `ui`, `bsqlite`, `pg`, `http`, `grpc`, `regex`, and compression libraries.
+
+## Languages
+
+`analyze` scans and ranks source files across:
+
+TypeScript / JavaScript · Python · C · Go · Ruby · Java · Kotlin · PHP · C# · Swift · Rust · PowerShell
+
 ## Commands
+
+<details>
+<summary>Show full command reference</summary>
 
 | Command | What it does |
 | --- | --- |
-| `analyze <path>` | Scans files (skipping build/cache directories), counts lines by language, infers `Pure`, `Fs`, `Net`, `Console`, `Error` effects, and prints a ranked Blood migration plan. Accepts a directory or a single file. |
-| `bridge <unit>` | Creates `blood/<unit>/package.blood`, `blood-anything.json`, `src/port.blood`, `cases/.gitkeep`, and `.gitignore`. `--cmd` stores the original command; `--effects a,b` sets suggested effects; `--force` overwrites an existing unit. |
-| `record <unit> --cases <file>` | Reads a JSONL input file and writes `cases/cases.jsonl`. With `--cmd`, runs the original program through the shell and records stdout and exit code for every case; without `--cmd`, each case must carry its own `expected` (and optional `exit_code`). |
-| `build <unit>` | Runs the real `blood build <entry> -o <binary>` in the unit directory and writes `target/build.json` with compiler version, source hash, and binary path. |
-| `diff <unit>` | Replays every recorded case against the compiled Blood binary, comparing exact stdout and exit code. Exits non-zero on any mismatch. |
-| `shadow <unit>` | Runs the original command and the compiled port side by side on recorded cases and writes `shadow-report.json` and `shadow-report.md`. |
-| `fuzz <unit>` | Generates deterministic fresh UTF-8 inputs (`--iterations`, `--seed`) and compares the original command with the port. Exits non-zero on a mismatch. |
-| `bench <unit>` | Times recorded cases against the port (and the original command when available). |
-| `gate <unit>` | Definition-of-done checks: manifest, safe source scan, compiler presence, `blood check`, `blood build`, recorded cases, replay, `blood test` (when tests exist), and differential fuzzing when `original_cmd` is recorded. Prints PASS/FAIL and exits non-zero on failure. Supports `--json`, `--cmd`, `--iterations`, `--seed`. |
-| `report <unit>` | Runs the gate and writes `blood/<unit>/REPORT.md` with the verdict and check table. |
-| `package <unit>` | Builds the unit and creates `blood/<unit>/dist/<unit>/` with `bin/<binary>`, `README.md`, and `blood-anything-package.json` including SHA-256 checksums. Never publishes. |
-| `map` | Lists scaffolded units under `blood/` with their case counts, build state, and recorded original command. |
-| `doctor` | Reports whether Blood, Clang, and local runtimes are available. |
-| `rules` | Prints the port rules: zero `unsafe`, explicit effects, pure leaves first, honest verification. |
-| `setup` | Prints an MCP client configuration; `--write` merges it into `.mcp.json` in the target directory. |
-| `clean` | Removes `target/` and `.blood/` caches under `blood/*`. |
-| `demo` | Runs the complete analyze → bridge → record → build → diff → shadow → gate → report loop in `./blood-demo` (or `--cwd <dir>`) against a real original program and the real Blood compiler. |
-| `mcp` | Serves the core workflow as MCP tools over stdio using JSON-RPC 2.0. |
+| `analyze <path>` | Scan files, count lines by language, infer `Pure`/`Fs`/`Net`/`Console`/`Error` effects, and rank candidates. |
+| `worth-it [path] --cmd <cmd>` | Time a workload and estimate whether porting to Blood is worth it (`--target <x>`, `--iterations <n>`). |
+| `bridge <unit>` | Scaffold `blood/<unit>/` with `package.blood`, `blood-anything.json`, `src/port.blood`, and `cases/`. |
+| `record <unit> --cases <file>` | Write `cases/cases.jsonl`; with `--cmd`, execute the original and capture stdout + exit code. |
+| `cases <unit>` | Summarize recorded cases; `--stats` shows input shapes, `--minimize` flags duplicate `(input, args)`. |
+| `build <unit>` | Run real `blood build <entry> -o <binary>` and record compiler version + source SHA-256 in `target/build.json`. |
+| `diff <unit>` | Replay recorded cases against the compiled Blood binary; exact stdout and exit code match. |
+| `drift <unit>` | Re-run `original_cmd` on every recorded case and fail if any original answer changed. |
+| `shadow <unit>` | Run the original command and compiled port side by side; writes `shadow-report.{json,md}`. |
+| `fuzz <unit>` | Generate deterministic UTF-8 inputs (`--iterations`, `--seed`) and compare original vs port. |
+| `bench <unit>` | Time recorded cases against the compiled port (and original when available). |
+| `confidence <unit>` *(alias: `coverage`)* | Score verification evidence and list edge cases not yet covered. |
+| `obligations` | List every unit under `blood/` and remaining blockers (`--check` exits non-zero if blocked). |
+| `gate <unit>` | Run all definition-of-done checks (PASS/FAIL, exit non-zero on failure). |
+| `selftest` | Plant broken ports in a scratch directory and prove static/drift/obligation checks catch them. |
+| `log` | Print the append-only audit trail from `blood/audit.jsonl`. |
+| `report <unit>` | Run `gate` and write `blood/<unit>/REPORT.md`. |
+| `package <unit>` | Create `blood/<unit>/dist/<unit>/` with binary, README, and SHA-256 checksums. Never publishes. |
+| `map` | List scaffolded units under `blood/` with case counts and build state. |
+| `doctor` | Report Blood compiler, Clang, and local runtime status. |
+| `rules` | Print Blood port rules (zero `unsafe`, explicit effects, pure leaves first, honest verification). |
+| `setup [--write]` | Print or merge the MCP client config into `.mcp.json`. |
+| `clean` | Remove `target/` and `.blood/` caches under `blood/*`. |
+| `demo` | Run the complete end-to-end loop in `./blood-demo` (or `--cwd <dir>`). |
+| `mcp` | Serve workflow tools over stdio using MCP JSON-RPC 2.0. |
 
 Common flags: `--json`, `--cwd <dir>`, `-h`/`--help`, `-V`/`--version`.
-Run `blood-anything help` for the full option list.
+
+</details>
 
 ## Unit layout
 
@@ -129,51 +247,35 @@ blood/<unit>/
 └── shadow-report.{json,md}    # written by `shadow`
 ```
 
-Unit names use ASCII letters, digits, `-`, and `_`, start with a letter, and are
-at most 64 characters. Blood package and namespace names replace `-` with `_`.
-
-### Case format
-
-Each line of `cases/cases.jsonl` is a JSON object:
-
-```json
-{"id":"world","input":"world","args":[],"expected":"hello, world","exit_code":0}
-```
-
-`id` defaults to `case-<line>`, `input` defaults to `""`, `args` defaults to
-`[]`, `exit_code` defaults to `0`. `stdout` is accepted as an alias for
-`expected`. Blank lines and lines starting with `#` are ignored. Duplicate IDs
-are rejected.
-
-The generated port contract is simple and explicit: the Blood `main` reads
-UTF-8 input from stdin, calls `port_<package>(input)`, and writes the returned
-string to stdout. Keep that adapter and replace the body of `port_<package>`
-with the ported logic; add real Blood `needs`/`fails` declarations as needed.
+Workspace audit trail: `blood/audit.jsonl` (append-only JSONL written by workflow commands).
 
 ## What `gate` verifies
 
 | Check | Requirement |
 | --- | --- |
 | `manifest` | `blood-anything.json` is readable and valid. |
-| `no_unsafe` | The source is non-empty, contains no `unsafe` keyword in code (comments and string literals are ignored), and has balanced delimiters. |
-| `compiler` | A Blood compiler was found (`BLOOD_BIN`, `blood`, or `bloodc`). |
+| `no_unsafe` | Non-empty source, zero `unsafe` keywords in code (comments/strings ignored), balanced delimiters. |
+| `compiler` | Blood compiler found (`BLOOD_BIN`, `blood`, or `bloodc`). |
 | `blood_check` | `blood check` succeeds in the unit directory. |
 | `blood_build` | `blood build <entry> -o <binary>` succeeds and produces the binary. |
-| `cases` | At least one recorded case exists and every case has an expected output. |
-| `replay` | Every recorded case matches the compiled binary's stdout and exit code. |
-| `blood_tests` | If tests are declared, `blood test` passes (skipped when no tests exist). |
-| `differential` | When `original_cmd` is recorded, fresh generated inputs match the original command's stdout and exit code (skipped otherwise). |
+| `cases` | At least one recorded case exists with an expected output. |
+| `replay` | Every recorded case matches compiled stdout and exit code. |
+| `blood_tests` | If tests exist, `blood test` passes (skipped when none exist). |
+| `differential` | When `original_cmd` is set, fresh generated inputs match the original (skipped otherwise). |
 
-A missing compiler is a hard failure for build-related checks; there is no
-simulated or fallback pass mode.
+A missing compiler is a hard failure for build checks — there is no simulated or fake pass mode.
 
 ## MCP server
 
 `blood-anything mcp` speaks MCP over stdio and exposes:
-`blood_doctor`, `blood_analyze`, `blood_bridge`, `blood_record`, `blood_build`,
-`blood_diff`, `blood_gate`, `blood_report`, `blood_map`, `blood_shadow`,
-`blood_fuzz`, and `blood_bench`. Use `blood-anything setup` to print a config,
-or `blood-anything setup --write` to merge the server entry into `.mcp.json`.
+
+`blood_doctor` · `blood_analyze` · `blood_worth_it` · `blood_bridge` · `blood_record` · `blood_cases` · `blood_build` · `blood_diff` · `blood_drift` · `blood_shadow` · `blood_fuzz` · `blood_bench` · `blood_confidence` · `blood_obligations` · `blood_gate` · `blood_report` · `blood_map` · `blood_log`
+
+Run `blood-anything setup --write` to merge the server entry into `.mcp.json`.
+
+## Security and privacy
+
+Recording runs the original program's real code. Work on a copy and use synthetic test data. `blood-anything` runs strictly locally: it sends none of your code, recordings, or results anywhere, collects no telemetry, and requires no account. See [SECURITY.md](./SECURITY.md) for the full threat model.
 
 ## Development
 
@@ -181,13 +283,12 @@ or `blood-anything setup --write` to merge the server entry into `.mcp.json`.
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo run -- selftest
 cargo run -- demo --cwd /tmp/blood-demo
 ```
 
-The integration tests invoke the real Blood compiler and Node.js, and skip only
-when those tools are absent. See [CONTRIBUTING.md](./CONTRIBUTING.md) for the
-full setup and [SECURITY.md](./SECURITY.md) for the threat model.
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for setup details and [CHANGELOG.md](./CHANGELOG.md) for release notes.
 
 ## License
 
-MIT © agnogad
+MIT © [agnogad](https://github.com/agnogad). Ports and generated code in your repository are yours.

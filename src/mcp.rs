@@ -1,5 +1,6 @@
 use crate::analyze::{analyze_repo, format_analysis_json};
 use crate::cli::{Options, VERSION};
+use crate::extras::{cmd_cases, cmd_confidence, cmd_drift, cmd_log, cmd_obligations, cmd_worth_it};
 use crate::json::{self, Json};
 use crate::workflow::{
     cmd_bench, cmd_bridge, cmd_build, cmd_diff, cmd_doctor, cmd_fuzz, cmd_gate, cmd_map,
@@ -264,6 +265,94 @@ fn tools_list() -> Json {
                 ),
             ),
         ]),
+        Json::object(vec![
+            ("name", Json::string("blood_worth_it")),
+            (
+                "description",
+                Json::string(
+                    "Profile a workload and estimate whether porting to Blood is worth a closer look.",
+                ),
+            ),
+            (
+                "inputSchema",
+                schema(
+                    vec![
+                        ("path", "string"),
+                        ("cwd", "string"),
+                        ("cmd", "string"),
+                        ("iterations", "integer"),
+                    ],
+                    vec!["cmd"],
+                ),
+            ),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_cases")),
+            (
+                "description",
+                Json::string("Inspect recorded cases for a unit (stats and duplicate detection)."),
+            ),
+            (
+                "inputSchema",
+                schema(
+                    vec![
+                        ("unit", "string"),
+                        ("cwd", "string"),
+                        ("stats", "boolean"),
+                        ("minimize", "boolean"),
+                    ],
+                    vec!["unit"],
+                ),
+            ),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_drift")),
+            (
+                "description",
+                Json::string(
+                    "Re-run the original command on every recorded case and flag any output drift.",
+                ),
+            ),
+            (
+                "inputSchema",
+                schema(
+                    vec![("unit", "string"), ("cwd", "string"), ("cmd", "string")],
+                    vec!["unit"],
+                ),
+            ),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_confidence")),
+            (
+                "description",
+                Json::string(
+                    "Report verification evidence and explicitly list what the recording did not cover.",
+                ),
+            ),
+            (
+                "inputSchema",
+                schema(vec![("unit", "string"), ("cwd", "string")], vec!["unit"]),
+            ),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_obligations")),
+            (
+                "description",
+                Json::string("List every scaffolded unit and remaining blockers before cutover."),
+            ),
+            (
+                "inputSchema",
+                schema(vec![("cwd", "string"), ("check", "boolean")], Vec::new()),
+            ),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_log")),
+            (
+                "description",
+                Json::string("Read the append-only audit trail in blood/audit.jsonl."),
+            ),
+            ("inputSchema", schema(vec![("cwd", "string")], Vec::new())),
+        ]),
     ];
     Json::object(vec![("tools", Json::Array(tools))])
 }
@@ -466,6 +555,76 @@ fn run_tool(name: &str, args: &ToolArgs<'_>) -> Result<Json, Json> {
             opts.cmd = args.str("cmd").map(str::to_string);
             opts.iterations = args.usize("iterations");
             match cmd_bench(&opts, unit) {
+                Ok(out) => Ok(text_result(&out, false)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_worth_it" => {
+            let mut opts = args.options();
+            opts.cmd = args.str("cmd").map(str::to_string);
+            opts.iterations = args.usize("iterations");
+            let path = args.str("path").unwrap_or(".");
+            match cmd_worth_it(&opts, path) {
+                Ok(out) => Ok(text_result(&out, false)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_cases" => {
+            let unit = require_unit(args)?;
+            let mut opts = args.options();
+            opts.stats = args.bool("stats").unwrap_or(false);
+            opts.minimize = args.bool("minimize").unwrap_or(false);
+            match cmd_cases(&opts, unit) {
+                Ok(out) => Ok(text_result(&out, false)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_drift" => {
+            let unit = require_unit(args)?;
+            let mut opts = args.options();
+            opts.cmd = args.str("cmd").map(str::to_string);
+            match cmd_drift(&opts, unit) {
+                Ok((passed, out)) => Ok(text_result(&out, !passed)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_confidence" => {
+            let unit = require_unit(args)?;
+            let opts = args.options();
+            match cmd_confidence(&opts, unit) {
+                Ok(out) => Ok(text_result(&out, false)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_obligations" => {
+            let mut opts = args.options();
+            opts.check = args.bool("check").unwrap_or(false);
+            match cmd_obligations(&opts) {
+                Ok((passed, out)) => Ok(text_result(&out, !passed)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_log" => {
+            let opts = args.options();
+            match cmd_log(&opts) {
                 Ok(out) => Ok(text_result(&out, false)),
                 Err(err) => Ok(text_result(
                     &Json::object(vec![("error", Json::string(err))]).to_compact_string(),

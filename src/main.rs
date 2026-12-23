@@ -1,7 +1,9 @@
 mod analyze;
+mod audit;
 mod blood;
 mod cases;
 mod cli;
+mod extras;
 mod fs_util;
 mod json;
 mod mcp;
@@ -11,6 +13,9 @@ mod workflow;
 
 use analyze::{analyze_repo, format_analysis_human, format_analysis_json};
 use cli::{HELP_TEXT, VERSION, parse_args};
+use extras::{
+    cmd_cases, cmd_confidence, cmd_drift, cmd_log, cmd_obligations, cmd_selftest, cmd_worth_it,
+};
 use std::env;
 use std::path::Path;
 use std::process::ExitCode;
@@ -51,6 +56,41 @@ fn run() -> Result<bool, String> {
                 print!("{}", format_analysis_human(&report));
             }
             Ok(true)
+        }
+        "worth-it" => {
+            let target = args.positionals.first().map_or(".", String::as_str);
+            print!("{}", cmd_worth_it(opts, target)?);
+            Ok(true)
+        }
+        "cases" => {
+            let unit = require_unit(&args.positionals, "cases")?;
+            print!("{}", cmd_cases(opts, unit)?);
+            Ok(true)
+        }
+        "drift" => {
+            let unit = require_unit(&args.positionals, "drift")?;
+            let (passed, text) = cmd_drift(opts, unit)?;
+            println!("{text}");
+            Ok(passed)
+        }
+        "confidence" | "coverage" => {
+            let unit = require_unit(&args.positionals, "confidence")?;
+            print!("{}", cmd_confidence(opts, unit)?);
+            Ok(true)
+        }
+        "obligations" => {
+            let (passed, text) = cmd_obligations(opts)?;
+            println!("{text}");
+            Ok(passed)
+        }
+        "log" => {
+            println!("{}", cmd_log(opts)?);
+            Ok(true)
+        }
+        "selftest" => {
+            let (passed, text) = cmd_selftest(opts)?;
+            print!("{text}");
+            Ok(passed)
         }
         "bridge" => {
             let unit = require_unit(&args.positionals, "bridge")?;

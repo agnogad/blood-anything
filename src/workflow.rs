@@ -128,6 +128,13 @@ pub fn cmd_bridge(opts: &Options, raw_unit: &str) -> Result<String, String> {
         .unwrap_or_else(|| vec!["Console".to_string()]);
     let (paths, manifest) =
         scaffold_unit(&opts.cwd, raw_unit, effects, opts.cmd.clone(), opts.force)?;
+    let _ = crate::audit::append_event(
+        &opts.cwd,
+        "bridge",
+        Some(&manifest.unit),
+        "ok",
+        &format!("scaffolded package {}", manifest.package),
+    );
     if opts.json {
         Ok(Json::object(vec![
             ("schema", Json::Int(1)),

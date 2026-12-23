@@ -12,25 +12,32 @@ replays recorded inputs against the compiled Blood port.
 Usage: blood-anything <COMMAND> [OPTIONS]
 
 Commands:
-  analyze  1. Map a repository and write a ranked, ordered Blood migration plan
-  bridge   2. Scaffold a Blood unit package with effect signatures (`needs`/`fails`)
-  record   3a. Record baseline cases into cases/cases.jsonl (optionally running --cmd)
-  build    3b. Compile the Blood unit with `blood build`
-  diff     3c. Replay recorded cases against the compiled Blood port
-  bench    3d. Benchmark the port (and the original with --cmd or recorded oracle)
-  fuzz     3e. Differential fuzz the port against the original command
-  shadow   4. Compare the original command and the port side by side
-  gate     5. Run the definition-of-done checks for a Blood port unit
-  package  6. Build a distributable folder with checksum metadata (never publishes)
-  report   Write a unit's REPORT.md with the gate results
-  map      Show every scaffolded unit under blood/ with its status
-  doctor   Check Blood compiler, Clang and local runtime status
-  rules    Show Blood port rules (algebraic effects, zero unsafe, linear types)
-  setup    Print or write the MCP / coding-agent setup config
-  clean    Remove build caches and target artifacts under blood/
-  demo     Run the full end-to-end loop in ./blood-demo (or --cwd <dir>)
-  mcp      Serve core steps as MCP tools over stdio
-  help     Print this message
+  analyze      1. Map a repository and write a ranked, ordered Blood migration plan
+  worth-it     Profile a workload and estimate whether porting to Blood is worth it
+  bridge       2. Scaffold a Blood unit package with effect signatures (`needs`/`fails`)
+  record       3a. Record baseline cases into cases/cases.jsonl (optionally running --cmd)
+  cases        Inspect recorded cases (--stats, --minimize)
+  build        3b. Compile the Blood unit with `blood build`
+  diff         3c. Replay recorded cases against the compiled Blood port
+  drift        Re-run the original command on recorded cases to detect oracle drift
+  bench        3d. Benchmark the port (and the original with --cmd or recorded oracle)
+  fuzz         3e. Differential fuzz the port against the original command
+  shadow       4. Compare the original command and the port side by side
+  confidence   Report verification evidence and what recorded cases missed (alias: coverage)
+  obligations  List units and remaining cutover blockers (--check exits non-zero)
+  gate         5. Run the definition-of-done checks for a Blood port unit
+  selftest     Plant broken ports in a scratch dir and prove checks catch them
+  log          Show the append-only audit trail in blood/audit.jsonl
+  package      6. Build a distributable folder with checksum metadata (never publishes)
+  report       Write a unit's REPORT.md with the gate results
+  map          Show every scaffolded unit under blood/ with its status
+  doctor       Check Blood compiler, Clang and local runtime status
+  rules        Show Blood port rules (algebraic effects, zero unsafe, linear types)
+  setup        Print or write the MCP / coding-agent setup config
+  clean        Remove build caches and target artifacts under blood/
+  demo         Run the full end-to-end loop in ./blood-demo (or --cwd <dir>)
+  mcp          Serve core steps as MCP tools over stdio
+  help         Print this message
 
 Options:
   --json              Emit machine-readable JSON
@@ -39,8 +46,12 @@ Options:
   --cmd <command>     Original program command (reads stdin, writes stdout)
   --cases <file>      JSONL case file for record
   --effects <list>    Comma-separated suggested effects for bridge
-  --iterations <n>    Iterations for bench (default 20) or fuzz (default 50)
+  --iterations <n>    Iterations for bench (default 20), fuzz (default 50), or worth-it (default 5)
   --seed <n>          Deterministic seed for fuzz and gate differential inputs
+  --target <x>        Minimum speedup target for worth-it (default 1.30)
+  --stats             Show input/output distribution stats for cases
+  --minimize          List duplicate (input, args) cases for cases
+  --check             Exit non-zero if obligations remain open
   --write             Write .mcp.json for setup
   -h, --help          Print help
   -V, --version       Print version
@@ -58,6 +69,10 @@ pub struct Options {
     pub iterations: Option<usize>,
     pub seed: Option<u64>,
     pub write: bool,
+    pub stats: bool,
+    pub minimize: bool,
+    pub check: bool,
+    pub target_speedup: Option<f64>,
     pub effects: Option<Vec<String>>,
 }
 
@@ -72,6 +87,10 @@ impl Default for Options {
             iterations: None,
             seed: None,
             write: false,
+            stats: false,
+            minimize: false,
+            check: false,
+            target_speedup: None,
             effects: None,
         }
     }
@@ -133,6 +152,28 @@ pub fn parse_args(args: Vec<String>) -> Result<ParsedArgs, String> {
                 "write" => {
                     reject_value(name)?;
                     options.write = true;
+                }
+                "stats" => {
+                    reject_value(name)?;
+                    options.stats = true;
+                }
+                "minimize" => {
+                    reject_value(name)?;
+                    options.minimize = true;
+                }
+                "check" => {
+                    reject_value(name)?;
+                    options.check = true;
+                }
+                "target" => {
+                    let raw = take_value(name)?;
+                    let parsed = raw
+                        .parse::<f64>()
+                        .map_err(|_| format!("invalid value for --target: '{raw}'"))?;
+                    if !parsed.is_finite() || parsed <= 0.0 {
+                        return Err("--target must be a positive number".to_string());
+                    }
+                    options.target_speedup = Some(parsed);
                 }
                 "help" => {
                     reject_value(name)?;
@@ -256,11 +297,13 @@ fn validate_options(parsed: &ParsedArgs) -> Result<(), String> {
     if opts.cmd.is_some() {
         allowed(
             "cmd",
-            &["bridge", "record", "shadow", "fuzz", "bench", "gate"],
+            &[
+                "bridge", "record", "shadow", "fuzz", "bench", "gate", "drift", "worth-it",
+            ],
         )?;
     }
     if opts.iterations.is_some() {
-        allowed("iterations", &["bench", "fuzz", "gate"])?;
+        allowed("iterations", &["bench", "fuzz", "gate", "worth-it"])?;
     }
     if opts.seed.is_some() {
         allowed("seed", &["fuzz", "gate"])?;
@@ -270,6 +313,15 @@ fn validate_options(parsed: &ParsedArgs) -> Result<(), String> {
     }
     if opts.write {
         allowed("write", &["setup"])?;
+    }
+    if opts.stats || opts.minimize {
+        allowed("stats/minimize", &["cases"])?;
+    }
+    if opts.check {
+        allowed("check", &["obligations"])?;
+    }
+    if opts.target_speedup.is_some() {
+        allowed("target", &["worth-it"])?;
     }
     if opts.force {
         allowed("force", &["bridge"])?;

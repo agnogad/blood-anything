@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 700" role="img" aria-labelledby="title description">
+  <title id="title">Blood Anything</title>
+  <desc id="description">Red blood-drip lettering on a dark blue starry background.</desc>
+  <rect width="1000" height="700" fill="#111343"/>
+
+  <g fill="#d9d9ef" opacity=".9">
+    <rect x="24" y="36" width="5" height="5"/><rect x="115" y="103" width="4" height="4"/>
+    <rect x="212" y="51" width="5" height="5"/><rect x="310" y="8" width="4" height="4"/>
+    <rect x="402" y="74" width="5" height="5"/><rect x="523" y="24" width="5" height="5"/>
+    <rect x="624" y="60" width="4" height="4"/><rect x="718" y="91" width="5" height="5"/>
+    <rect x="814" y="18" width="4" height="4"/><rect x="930" y="65" width="5" height="5"/>
+    <rect x="58" y="628" width="5" height="5"/><rect x="160" y="682" width="4" height="4"/>
+    <rect x="276" y="647" width="5" height="5"/><rect x="405" y="674" width="4" height="4"/>
+    <rect x="501" y="623" width="5" height="5"/><rect x="620" y="665" width="5" height="5"/>
+    <rect x="735" y="621" width="4" height="4"/><rect x="846" y="676" width="5" height="5"/>
+  </g>
+
+  <g fill="#b30017">
+    <path d="M52 426 C52 354 91 306 118 236 C128 212 127 195 137 195
+      C148 195 150 214 158 236 C188 295 230 344 230 414
+      C230 470 198 500 164 500 C120 500 52 480 52 426 Z"/>
+    <path d="M106 477 C99 514 92 542 96 561 C100 575 124 574 126 557
+      C128 536 132 515 145 493 Z"/>
+    <path d="M180 478 C176 519 169 544 177 563 C184 578 205 570 203 551
+      C201 531 206 507 219 489 Z"/>
+  </g>
+
+  <g fill="#c6001b" stroke="#b30017" stroke-width="3" stroke-linejoin="round"
+     font-family="DejaVu Serif, serif" font-weight="900" text-anchor="middle">
+    <text x="570" y="410" font-size="230" transform="rotate(-5 570 410)"
+      letter-spacing="-18">BLOOD</text>
+    <text x="530" y="565" font-size="144" transform="rotate(-3 530 565)"
+      letter-spacing="-10">ANYTHING</text>
+  </g>
+</svg>

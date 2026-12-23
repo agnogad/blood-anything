@@ -1,6 +1,6 @@
 [package]
 name = "blood-anything"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Rewrite apps in Blood lang one verified piece at a time: analyze, bridge, record, build, replay, gate."

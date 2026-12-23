@@ -1,6 +1,6 @@
 {
   "name": "blood-anything",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Rewrite TypeScript/JavaScript, Python, C, Go, Ruby, Java, Kotlin, PHP, C#, Swift, Rust or PowerShell apps in Blood lang, one verified piece at a time, using the real Blood compiler.",
   "keywords": [
     "blood",
@@ -37,10 +37,10 @@
     "test": "node bin/blood-anything.js --version && node bin/blood-anything.js doctor --json"
   },
   "optionalDependencies": {
-    "blood-anything-darwin-arm64": "0.1.0",
-    "blood-anything-darwin-x64": "0.1.0",
-    "blood-anything-linux-arm64": "0.1.0",
-    "blood-anything-linux-x64": "0.1.0",
-    "blood-anything-win32-x64": "0.1.0"
+    "blood-anything-darwin-arm64": "0.2.0",
+    "blood-anything-darwin-x64": "0.2.0",
+    "blood-anything-linux-arm64": "0.2.0",
+    "blood-anything-linux-x64": "0.2.0",
+    "blood-anything-win32-x64": "0.2.0"
   }
 }

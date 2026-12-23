@@ -30,7 +30,7 @@ Scaffolds real <code>package.blood</code> units with <code>needs</code>/<code>fa
 <a href="#why-blood">Why Blood</a>
 </td>
 <td width="33%" valign="top">
-<b>20-tool MCP server</b><br>
+<b>25-tool MCP server</b><br>
 Connect Claude Code, Codex, or any MCP client over stdio JSON-RPC 2.0 with <code>blood-anything setup --write</code>.<br>
 <a href="#mcp-server">MCP setup</a>
 </td>
@@ -54,18 +54,38 @@ Connect Claude Code, Codex, or any MCP client over stdio JSON-RPC 2.0 with <code
 
 ### Requirements
 
-- [Blood compiler](https://github.com/anomalyco/blood) `0.0.19` or newer
+- [Blood compiler](https://github.com/anomalyco/blood) `0.0.19` or newer (required for `build`, `diff`, `gate`, and the other verification commands)
 - [Clang](https://clang.llvm.org/) `16` or newer (required by `blood build`)
-- Node.js `18+` for the npm launcher and built-in end-to-end demo
+- Node.js `18+` for the npm launcher and the built-in end-to-end demo
+- Rust `1.88+` only when installing from crates.io or source
+
+### Published packages (crates.io, npm, prebuilt binaries)
+
+```sh
+# Rust binary from crates.io
+cargo install blood-anything
+
+# or prebuilt binary from GitHub Releases without a Rust toolchain
+cargo binstall blood-anything
+
+# or npm launcher (bundles/selects the matching platform binary)
+npm install -g blood-anything
+
+# or directly from git
+cargo install --git https://github.com/agnogad/blood-anything
+```
+
+- **crates.io**: [`blood-anything`](https://crates.io/crates/blood-anything) (`cargo install blood-anything`)
+- **npm**: [`blood-anything`](https://www.npmjs.com/package/blood-anything) (`npm install -g blood-anything`)
+- **GitHub Releases**: tarballs `blood-anything-v<version>-<target>.tar.gz`, standalone `blood-anything-<target>` binaries, and `SHA256SUMS`
 
 ```sh
 # 1. Install the Blood toolchain
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
 export PATH="$HOME/.blood/bin:$PATH"
 
-# 2. Install blood-anything (Cargo or npm)
-cargo install --git https://github.com/agnogad/blood-anything
-# or: npm install -g blood-anything
+# 2. Install blood-anything (see methods above)
+cargo install blood-anything
 
 # 3. Verify your setup and scan a repo
 blood-anything doctor
@@ -100,7 +120,7 @@ When a workload is already fast or dominated by OS spawn overhead, it tells you 
 
 ### Check the verifier itself
 
-Run `selftest` in any directory. It plants intentionally broken ports and recordings (hardcoded answer tables, `unsafe` blocks, unbalanced delimiters, drifted oracle outputs, tampered/stale recording provenance, duplicate cases, incomplete units) in a scratch folder and verifies that `blood-anything` catches every one of them:
+Run `selftest` in any directory. It plants intentionally broken ports and recordings (hardcoded answer tables, `unsafe` blocks, unbalanced delimiters, drifted oracle outputs, tampered/stale recording provenance, duplicate cases, incomplete units) and exercises the verifier's calibration helpers (altered-answer rejection, mutation planning, input shrinking, verifier fingerprinting) in a scratch folder, verifying that `blood-anything` catches every one of them:
 
 ```sh
 blood-anything selftest
@@ -116,7 +136,7 @@ blood-anything demo
 Or migrate one unit of your own repository step by step:
 
 ```text
-analyze -> worth-it -> bridge -> record -> port src/port.blood -> build -> diff -> drift -> shadow -> fuzz -> gate -> report
+analyze -> worth-it -> bridge -> record -> port src/port.blood -> build -> diff -> canary -> mutate -> drift -> shadow -> fuzz -> challenge -> gate -> report
 ```
 
 ```sh
@@ -140,14 +160,19 @@ blood-anything confidence greet
 # 4. Implement blood/greet/src/port.blood, then compile and verify
 blood-anything build greet
 blood-anything diff greet
+blood-anything canary greet                 # replay accepts real answers, rejects altered ones
+blood-anything mutate greet --limit 8 --strict
 blood-anything drift greet
 blood-anything shadow greet
-blood-anything fuzz greet --iterations 50 --seed 42
+blood-anything fuzz greet --iterations 50 --seed 42 --shrink
+blood-anything challenge greet --cases extra-cases.jsonl --shrink
+blood-anything shrink greet --input "known failing input"   # minimize one mismatch
 blood-anything gate greet --json
-blood-anything report greet
+blood-anything report greet --junit junit.xml
+blood-anything verifier
 ```
 
-**What a pass means.** `diff` compares exact stdout and exit codes against `cases/cases.jsonl`, groups mismatches by cause with stable IDs, and reports the first differing line/column. `gate` enforces manifest validity, zero `unsafe`, balanced delimiters, recording provenance (`recorded-from.json`), anti-hardcoding literal checks, real `blood check` / `blood build` / `blood test`, recorded replay, and held-out fresh differential inputs when `original_cmd` is set. Run `confidence <unit>` to see what edge cases (unicode, multiline, empty, whitespace, large payloads, error paths) and checks were **not** covered yet.
+**What a pass means.** `diff` compares exact stdout and exit codes against `cases/cases.jsonl`, groups mismatches by cause with stable IDs, and reports the first differing line/column. `canary` calibrates the replay comparator, `mutate` compiles one small operator mutant at a time and checks that recorded cases kill it, and `challenge` tests extra cases against both original and port without rebasing the recording (`--keep` appends regressions). `fuzz --shrink` and `shrink` minimize failing stdin with bounded delta debugging. `gate` enforces manifest validity, zero `unsafe`, balanced delimiters, recording provenance (`recorded-from.json`), anti-hardcoding literal checks, real `blood check` / `blood build` / `blood test`, recorded replay, and held-out fresh differential inputs when `original_cmd` is set. Run `confidence <unit>` to see what edge cases (unicode, multiline, empty, whitespace, large payloads, error paths) and checks were **not** covered yet.
 
 ## Where should I start?
 
@@ -159,7 +184,10 @@ blood-anything report greet
 | Can I trust the recording and case file? | `blood-anything drift <unit>` and `blood-anything gate <unit>` (recording integrity) |
 | Did the original program change since recording? | `blood-anything drift <unit>` |
 | What still blocks cutover? | `blood-anything obligations --check` |
-| Can I trust the verifier itself? | `blood-anything selftest` |
+| Can I trust the verifier itself? | `blood-anything selftest` and `blood-anything verifier` |
+| Would my recorded cases catch a wrong port? | `blood-anything canary <unit>` and `blood-anything mutate <unit> --strict` |
+| Is a fuzz mismatch hiding behind noisy input? | `blood-anything fuzz <unit> --shrink` or `blood-anything shrink <unit> --input "<text>"` |
+| How do I publish gate results in CI? | `blood-anything report <unit> --junit junit.xml` |
 | What happened in previous runs? | `blood-anything log` (reads `blood/audit.jsonl`) |
 
 ## Why Blood
@@ -217,19 +245,24 @@ TypeScript / JavaScript · Python · C · Go · Ruby · Java · Kotlin · PHP ·
 | `cases <unit>` | Summarize recorded cases; `--stats` shows input/output shapes and sources, `--minimize [--write]` detects/dedupes exact duplicate `(input, args)` while keeping conflicting outputs visible. |
 | `build <unit>` | Run real `blood build <entry> -o <binary>` and record compiler version + source SHA-256 in `target/build.json`. |
 | `diff <unit>` | Replay recorded cases against the compiled Blood binary; exact stdout and exit code match, mismatches grouped by cause with first-diff location (`--all` lists every failure). Writes `.blood-anything/last-diff.json`. |
+| `canary <unit>` | Calibrate replay: every real recorded answer must be accepted, while deterministically altered stdout and exit expectations must be rejected. |
+| `mutate <unit>` | Mutation-test the port: apply one operator/boolean mutation at a time to a temp copy, compile with the real Blood compiler, replay cases, and report killed/survived/inconclusive mutants (`--limit`, `--strict`, `--json`). Writes `.blood-anything/last-mutate.json`. |
+| `challenge <unit> --cases <file>` | Validate extra cases against the original (when available) and port without modifying the recording; `--keep` appends port mismatches as `source=challenge` regressions with valid provenance update, `--shrink` minimizes failing inputs. |
+| `shrink <unit> --input <text>` | Minimize a known mismatching stdin input with bounded delta debugging (`--budget`, default 64 trials), reporting original/port outputs and mismatch group. |
 | `drift <unit>` | Re-run `original_cmd` on every recorded case and fail if any original answer changed or recording provenance is tampered/invalid. |
 | `shadow <unit>` | Run the original command and compiled port side by side; writes `shadow-report.{json,md}` with mismatch groups. |
-| `fuzz <unit>` | Differential-fuzz with semantic generators (unicode, JSON, shell, numeric edge cases, mutations; `--iterations`, `--seed`); `--keep` appends failing inputs as `source=fuzz` regression cases and preserves valid provenance. |
+| `fuzz <unit>` | Differential-fuzz with semantic generators (unicode, JSON, shell, numeric edge cases, mutations; `--iterations`, `--seed`); `--shrink` minimizes failures (`--budget`), `--keep` appends failing inputs as `source=fuzz` regression cases and preserves valid provenance. |
 | `bench <unit>` | Time recorded cases against the compiled port (and original when available). |
 | `confidence <unit>` *(alias: `coverage`)* | Score verification evidence, recording integrity, literal cleanliness, gate receipt, and list what is not covered. |
 | `obligations` | List every unit under `blood/` and remaining blockers including provenance, literals, and gate receipt (`--check` exits non-zero if blocked). |
 | `gate <unit>` | Run all definition-of-done checks (PASS/FAIL, exit non-zero on failure) and write `.blood-anything/last-gate.json`. |
-| `selftest` | Plant broken ports/recordings in a scratch directory and prove static, provenance, diff, literal, minimization, drift, and obligation checks catch them. |
+| `selftest` | Plant broken ports/recordings in a scratch directory and prove static, provenance, diff, literal, minimization, drift, obligation, calibration, mutation-planning, shrinking, and verifier-fingerprint checks work. |
 | `log` | Print the append-only audit trail from `blood/audit.jsonl`. |
-| `report <unit>` | Run `gate` and write `blood/<unit>/REPORT.md`. |
+| `report <unit>` | Run `gate`, write `blood/<unit>/REPORT.md`, and optionally emit JUnit XML with `--junit <file>`. |
 | `package <unit>` | Create `blood/<unit>/dist/<unit>/` with binary, README, and SHA-256 checksums. Never publishes. |
 | `map` | List scaffolded units under `blood/` with case counts and build state. |
 | `doctor` | Report Blood compiler, Clang, and local runtime status. |
+| `verifier` | Show tool version, executable SHA-256, Blood compiler fingerprint, and local runtime paths/hashes used for gate receipt staleness. |
 | `rules` | Print Blood port rules (zero `unsafe`, explicit effects, pure leaves first, honest verification). |
 | `setup [--write]` | Print or merge the MCP client config into `.mcp.json`. |
 | `clean` | Remove `target/` and `.blood/` caches under `blood/*`. |
@@ -237,7 +270,7 @@ TypeScript / JavaScript · Python · C · Go · Ruby · Java · Kotlin · PHP ·
 | `mcp` | Serve workflow tools over stdio using MCP JSON-RPC 2.0. |
 
 Common flags: `--json`, `--cwd <dir>`, `-h`/`--help`, `-V`/`--version`.
-Command flags: `--all` (diff), `--no-edge-cases` (record), `--keep` (fuzz), `--write` (cases --minimize or setup), `--stats`/`--minimize` (cases), `--iterations`/`--seed`/`--target`/`--cmd`/`--check`.
+Command flags: `--all` (diff), `--no-edge-cases` (record), `--keep`/`--shrink`/`--budget` (fuzz, challenge), `--limit`/`--strict` (mutate), `--input`/`--budget`/`--cmd` (shrink), `--junit` (report), `--write` (cases --minimize or setup), `--stats`/`--minimize` (cases), `--iterations`/`--seed`/`--target`/`--cmd`/`--check`.
 
 </details>
 
@@ -275,13 +308,13 @@ Workspace audit trail: `blood/audit.jsonl` (append-only JSONL written by workflo
 | `blood_tests` | If tests exist, `blood test` passes (skipped when none exist). |
 | `differential` | When `original_cmd` is set, held-out fresh mutations/perturbations match the original (skipped otherwise). |
 
-A missing compiler is a hard failure for build checks — there is no simulated or fake pass mode. `gate` writes a JSON receipt to `.blood-anything/last-gate.json`; `confidence` and `obligations` treat a missing, stale, or failed receipt as a blocker.
+A missing compiler is a hard failure for build checks — there is no simulated or fake pass mode. `gate` writes a JSON receipt to `.blood-anything/last-gate.json` including source/case digests and the verifier executable SHA-256 (`verifier_sha256`); changing the verifier binary, compiler inputs, source, or cases makes the receipt stale, and `confidence`/`obligations` treat a missing, stale, or failed receipt as a blocker.
 
 ## MCP server
 
 `blood-anything mcp` speaks MCP over stdio and exposes:
 
-`blood_doctor` · `blood_analyze` · `blood_worth_it` · `blood_profile` · `blood_bridge` · `blood_record` · `blood_cases` · `blood_build` · `blood_diff` · `blood_drift` · `blood_shadow` · `blood_fuzz` · `blood_bench` · `blood_confidence` · `blood_obligations` · `blood_gate` · `blood_report` · `blood_map` · `blood_log` · `blood_selftest`
+`blood_doctor` · `blood_analyze` · `blood_worth_it` · `blood_profile` · `blood_verifier` · `blood_bridge` · `blood_record` · `blood_cases` · `blood_build` · `blood_diff` · `blood_canary` · `blood_mutate` · `blood_challenge` · `blood_shrink` · `blood_drift` · `blood_shadow` · `blood_fuzz` · `blood_bench` · `blood_confidence` · `blood_obligations` · `blood_gate` · `blood_report` · `blood_map` · `blood_log` · `blood_selftest`
 
 Run `blood-anything setup --write` to merge the server entry into `.mcp.json`.
 

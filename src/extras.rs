@@ -11,12 +11,16 @@ use crate::blood::{
 use crate::cases::{Case, load_cases, write_cases};
 use crate::cli::{Options, VERSION};
 use crate::diagnostics::{classify_mismatch, find_hardcoded_outputs};
+use crate::fs_util::{find_in_path, tool_version};
 use crate::json::Json;
+use crate::mutate::plan_mutations;
 use crate::process::run_shell;
 use crate::profile::try_profile;
 use crate::provenance::{
-    IntegrityStatus, cases_digest, check_integrity, gate_receipt_status, write_recording_meta,
+    IntegrityStatus, cases_digest, check_integrity, current_verifier_sha256, file_sha256,
+    gate_receipt_status, write_recording_meta,
 };
+use crate::shrink::shrink_with;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1015,6 +1019,91 @@ pub fn cmd_log(opts: &Options) -> Result<String, String> {
     Ok(out)
 }
 
+/// Fingerprint the verifier build, Blood compiler, and local runtimes. Gate
+/// receipts embed the verifier hash, so upgrading the verifier invalidates old
+/// receipts and makes `confidence`/`obligations` report them as stale.
+pub fn cmd_verifier(opts: &Options) -> String {
+    let executable = std::env::current_exe()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+    let verifier_sha = current_verifier_sha256();
+    let compiler = find_compiler();
+    let compiler_json = match &compiler {
+        Some(compiler) => Json::object(vec![
+            ("name", Json::string(&compiler.name)),
+            ("path", Json::string(compiler.path.display().to_string())),
+            ("version", Json::string(compiler.describe())),
+            ("sha256", Json::string(file_sha256(&compiler.path))),
+            ("supported", Json::Bool(compiler.is_supported())),
+        ]),
+        None => Json::Null,
+    };
+    let runtimes = [
+        ("node", "--version"),
+        ("python3", "--version"),
+        ("git", "--version"),
+        ("cargo", "--version"),
+        ("go", "version"),
+        ("clang", "--version"),
+    ];
+    let mut runtime_entries: Vec<(String, Json)> = Vec::new();
+    let mut human_lines: Vec<String> = Vec::new();
+    for (bin, flag) in runtimes {
+        let Some(path) = find_in_path(bin) else {
+            runtime_entries.push((bin.to_string(), Json::Null));
+            human_lines.push(format!("  {bin:<8} : missing"));
+            continue;
+        };
+        let version = tool_version(bin, flag).unwrap_or_else(|| "present".to_string());
+        let sha = file_sha256(&path);
+        runtime_entries.push((
+            bin.to_string(),
+            Json::object(vec![
+                ("path", Json::string(path.display().to_string())),
+                ("version", Json::string(&version)),
+                ("sha256", Json::string(&sha)),
+            ]),
+        ));
+        human_lines.push(format!(
+            "  {bin:<8} : {version} ({} sha256 {})",
+            path.display(),
+            &sha[..sha.len().min(12)]
+        ));
+    }
+    if opts.json {
+        return Json::object(vec![
+            ("schema", Json::Int(1)),
+            ("tool_version", Json::string(VERSION)),
+            ("executable", Json::string(&executable)),
+            ("verifier_sha256", Json::string(&verifier_sha)),
+            ("compiler", compiler_json),
+            ("runtimes", Json::Object(runtime_entries)),
+        ])
+        .to_compact_string();
+    }
+    let mut out = format!(
+        "blood-anything verifier\n  tool version : {VERSION}\n  executable   : {executable}\n  verifier hash: {verifier_sha}\n"
+    );
+    match &compiler {
+        Some(compiler) => {
+            let sha = file_sha256(&compiler.path);
+            out.push_str(&format!(
+                "  blood compiler: {} ({}, sha256 {})\n",
+                compiler.describe(),
+                compiler.path.display(),
+                &sha[..sha.len().min(12)]
+            ));
+        }
+        None => out.push_str("  blood compiler: MISSING\n"),
+    }
+    out.push_str("  runtimes:\n");
+    for line in human_lines {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
 /// Plant intentionally broken ports in a scratch directory and prove the checks catch them.
 pub fn cmd_selftest(opts: &Options) -> Result<(bool, String), String> {
     let nanos = SystemTime::now()
@@ -1078,6 +1167,52 @@ pub fn cmd_selftest(opts: &Options) -> Result<(bool, String), String> {
         "diff-groups-and-locates",
         diff_caught,
         "mismatches share a stable group id and report line/column",
+    ));
+
+    // 6. Canary calibration must notice altered expectations.
+    let altered_caught = crate::workflow::altered_answer("hello") != "hello"
+        && !crate::workflow::altered_answer("").is_empty()
+        && crate::workflow::altered_answer("apple") != "apple";
+    results.push((
+        "altered-answer-rejected",
+        altered_caught,
+        "canary perturbation changes every expectation",
+    ));
+
+    // 7. Mutation planner must skip comments/literals and produce applicable edits.
+    let mutation_src =
+        "// x >= 1\nlet t = \"a && true\"\nif n >= 2 && t == \"a\" { n + 1 } else { n - 1 }\n";
+    let (mutations, _) = plan_mutations(mutation_src, 20);
+    let mutation_ok = mutations.iter().any(|m| m.label == "boundary: >= to >")
+        && mutations
+            .iter()
+            .all(|m| m.start > mutation_src.find("let t").unwrap_or(0))
+        && mutations
+            .iter()
+            .any(|m| m.apply(mutation_src).build().is_some());
+    results.push((
+        "mutation-planner",
+        mutation_ok,
+        "operator mutations skip comments and string literals",
+    ));
+
+    // 8. Shrinker must reduce a failing input to a minimal counterexample.
+    let shrunk = shrink_with("xxbadxx", 100, |candidate| candidate.contains("bad"));
+    let shrink_ok = shrunk.input == "bad" && shrunk.improved();
+    results.push((
+        "shrink-minimizes",
+        shrink_ok,
+        "delta debugging minimizes a failing input",
+    ));
+
+    // 9. Verifier fingerprint must be a stable SHA-256 of the current executable.
+    let verifier_hash = current_verifier_sha256();
+    let verifier_ok =
+        verifier_hash.len() == 64 && verifier_hash.chars().all(|ch| ch.is_ascii_hexdigit());
+    results.push((
+        "verifier-fingerprint",
+        verifier_ok,
+        "current verifier executable hashes to 64 hex chars",
     ));
 
     // Existing: `cases` duplicate detection & `drift` detection against a changing oracle.
@@ -1301,6 +1436,10 @@ mod tests {
         assert!(passed, "{text}");
         assert!(text.contains("recording-tamper-caught"));
         assert!(text.contains("recording-stale-caught"));
+        assert!(text.contains("altered-answer-rejected"));
+        assert!(text.contains("mutation-planner"));
+        assert!(text.contains("shrink-minimizes"));
+        assert!(text.contains("verifier-fingerprint"));
         assert!(text.contains("hardcoded-output-table"));
         assert!(text.contains("cases-minimize-dedupes"));
         assert!(text.contains("diff-groups-and-locates"));

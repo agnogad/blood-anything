@@ -168,6 +168,7 @@ pub struct GateReceipt {
     pub cases_sha256: String,
     pub recording_status: String,
     pub compiler: Option<String>,
+    pub verifier_sha256: String,
     pub matched: usize,
     pub total: usize,
     pub differential_seed: Option<u64>,
@@ -188,6 +189,7 @@ impl GateReceipt {
             ("cases_sha256", Json::string(&self.cases_sha256)),
             ("recording_status", Json::string(&self.recording_status)),
             ("compiler", Json::opt_string(self.compiler.as_deref())),
+            ("verifier_sha256", Json::string(&self.verifier_sha256)),
             (
                 "matched",
                 Json::Int(i64::try_from(self.matched).unwrap_or(i64::MAX)),
@@ -231,6 +233,7 @@ impl GateReceipt {
                 .unwrap_or("missing")
                 .to_string(),
             compiler: value.get_str("compiler").map(str::to_string),
+            verifier_sha256: value.get_str("verifier_sha256").unwrap_or("").to_string(),
             matched: value
                 .get("matched")
                 .and_then(Json::as_i64)
@@ -271,6 +274,23 @@ pub fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// SHA-256 of the currently running blood-anything executable. Gate receipts
+/// record this so a different verifier build makes an old PASS stale.
+pub fn current_verifier_sha256() -> String {
+    match std::env::current_exe() {
+        Ok(path) => file_sha256(&path),
+        Err(_) => "unknown".to_string(),
+    }
+}
+
+/// SHA-256 of an arbitrary file, or `"unknown"` when it cannot be read.
+pub fn file_sha256(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(bytes) => sha256_hex(&bytes),
+        Err(_) => "unknown".to_string(),
+    }
+}
+
 pub fn meta_path(paths: &UnitPaths) -> PathBuf {
     paths.dir.join(META_FILE)
 }
@@ -284,6 +304,29 @@ pub fn cases_digest(cases: &[Case]) -> String {
 /// The digest binds each relative path to its content hash, so it is stable
 /// across filesystems and directory iteration order.
 pub fn source_fingerprint(root: &Path) -> Result<(usize, String), String> {
+    source_fingerprint_skipping(root, None)
+}
+
+/// Like [`source_fingerprint`], but ignores one extra file (used when a
+/// challenge cases file outside `blood/` is added to trigger regression
+/// capture without invalidating the existing recording).
+pub fn source_fingerprint_skipping(
+    root: &Path,
+    skip: Option<&Path>,
+) -> Result<(usize, String), String> {
+    let skip_key = skip.and_then(|path| {
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            root.join(path)
+        };
+        let root_canon = fs::canonicalize(root).ok()?;
+        let skip_canon = fs::canonicalize(&absolute).ok()?;
+        skip_canon
+            .strip_prefix(&root_canon)
+            .ok()
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+    });
     let files = collect_files(root, MAX_FINGERPRINT_FILES)?;
     let mut entries: Vec<(String, String)> = Vec::new();
     for path in files {
@@ -299,6 +342,9 @@ pub fn source_fingerprint(root: &Path) -> Result<(usize, String), String> {
         };
         let first = rel.split('/').next().unwrap_or("");
         if first == "blood" || first == RECEIPT_DIR {
+            continue;
+        }
+        if skip_key.as_deref() == Some(rel.as_str()) {
             continue;
         }
         let bytes = match fs::read(&path) {
@@ -362,6 +408,29 @@ pub fn check_integrity(
     manifest: &UnitManifest,
     cases: &[Case],
 ) -> IntegrityReport {
+    check_integrity_skipping(cwd, paths, manifest, cases, None)
+}
+
+/// Check integrity while ignoring one additional file in the source tree
+/// fingerprint. Used by `challenge --keep` when the external cases file was
+/// added after recording.
+pub fn check_integrity_ignoring_file(
+    cwd: &Path,
+    paths: &UnitPaths,
+    manifest: &UnitManifest,
+    cases: &[Case],
+    ignored: &Path,
+) -> IntegrityReport {
+    check_integrity_skipping(cwd, paths, manifest, cases, Some(ignored))
+}
+
+fn check_integrity_skipping(
+    cwd: &Path,
+    paths: &UnitPaths,
+    manifest: &UnitManifest,
+    cases: &[Case],
+    skip_file: Option<&Path>,
+) -> IntegrityReport {
     let meta = match load_recording_meta(paths) {
         Ok(meta) => meta,
         Err(err) => {
@@ -410,7 +479,7 @@ pub fn check_integrity(
             short_hash(&digest)
         ));
     }
-    match source_fingerprint(cwd) {
+    match source_fingerprint_skipping(cwd, skip_file) {
         Ok((files, source_sha)) => {
             if files != meta.source_files || source_sha != meta.source_sha256 {
                 stale = true;
@@ -489,9 +558,11 @@ pub fn gate_receipt_status(
         .map(|bytes| sha256_hex(&bytes))
         .unwrap_or_default();
     let digest = cases_digest(cases);
+    let verifier_sha = current_verifier_sha256();
     if receipt.tool_version != tool_version
         || receipt.source_sha256 != source_sha
         || receipt.cases_sha256 != digest
+        || receipt.verifier_sha256 != verifier_sha
     {
         return ("stale", Some(receipt));
     }

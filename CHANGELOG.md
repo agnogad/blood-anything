@@ -4,6 +4,52 @@ All notable changes to this project are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.4.0 — 2026-12-23
+
+### Added
+
+- `canary <unit>` calibrates replay: real recorded stdout/exit answers must be
+  accepted and deterministic alterations of every expectation must be rejected
+  (catches tautological or broken comparators).
+- `mutate <unit> [--limit <n>] [--strict] [--json]` mutation-tests ports: plans
+  single operator/boolean mutations outside comments and literals, compiles each
+  mutant with the real Blood compiler in a temporary unit copy, replays recorded
+  cases, and reports killed/survived/inconclusive mutants with the killing case.
+  Writes `.blood-anything/last-mutate.json`; mutant runs are timeout-bounded so
+  nonterminating mutants count as killed.
+- `challenge <unit> --cases <file> [--keep] [--shrink] [--budget <n>]` validates
+  external cases against the original command and port without rebasing the
+  recording. `--keep` appends port mismatches as `source=challenge` regressions
+  with valid provenance update (ignoring the external cases file itself when
+  validating the pre-existing recording), and `--shrink` minimizes failures.
+- `shrink <unit> --input <text> [--cmd <cmd>] [--budget <n>]` minimizes a known
+  failing stdin input via bounded delta debugging (lines then chars) and reports
+  the smaller counterexample, original/port outputs, and mismatch group.
+- `fuzz --shrink [--budget <n>]` minimizes each failing fuzz input and records
+  `original_input`, `shrink_trials`, and `shrink_budget_exhausted` in failures
+  and kept regression cases.
+- `report <unit> --junit <file>` writes JUnit XML from gate checks (failures as
+  `<failure>`, skips as `<skipped>`, XML-escaped).
+- `verifier` prints tool version, executable SHA-256, Blood compiler path/hash,
+  and local runtime versions/hashes. Gate receipts now include
+  `verifier_sha256`; a different verifier binary makes old receipts stale.
+- MCP server: added `blood_canary`, `blood_mutate`, `blood_challenge`,
+  `blood_shrink`, and `blood_verifier`, plus `junit` on `blood_report` and
+  `shrink`/`budget` on `blood_fuzz` — 25 tools total.
+- `selftest` now runs 15 planted checks, adding altered-answer rejection,
+  mutation planning, shrinking, and verifier fingerprint checks.
+- README documents published install methods: `cargo install blood-anything`
+  (crates.io), `cargo binstall blood-anything`, `npm install -g blood-anything`
+  (npm), and GitHub release artifacts.
+
+### Changed
+
+- Process helper supports wall-clock timeouts (`run_program_with_timeout`) and
+  reports `timed_out` on captured results; mutation replay uses a 3 second limit
+  per case.
+- Automation and JSON output for new commands are schema-versioned and append
+  audit events (`canary`, `mutate`, `challenge`, `shrink`).
+
 ## 0.3.0 — 2026-12-23
 
 ### Added

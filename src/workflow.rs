@@ -14,12 +14,14 @@ use crate::fs_util::find_in_path;
 use crate::fs_util::tool_version;
 use crate::fs_util::write_file_atomic;
 use crate::json::Json;
-use crate::process::{run_program, run_shell};
+use crate::mutate::plan_mutations;
+use crate::process::{run_program, run_program_with_timeout, run_shell};
 use crate::provenance::{
-    GateReceipt, cases_digest, check_integrity, now_epoch_secs, receipt_dir, write_gate_receipt,
-    write_recording_meta,
+    GateReceipt, cases_digest, check_integrity, check_integrity_ignoring_file,
+    current_verifier_sha256, now_epoch_secs, receipt_dir, write_gate_receipt, write_recording_meta,
 };
 use crate::sha256::sha256_hex;
+use crate::shrink::shrink_with;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -339,6 +341,25 @@ impl ReplayReport {
     }
 }
 
+fn answers_match(expected: &str, expected_exit: i32, got: &str, got_exit: i32) -> bool {
+    expected == got && expected_exit == got_exit
+}
+
+/// Deterministically alter an expected stdout value so canary checks can prove
+/// the comparator rejects a corrupted oracle answer.
+pub(crate) fn altered_answer(text: &str) -> String {
+    match text.chars().next() {
+        None => "x".to_string(),
+        Some(first) => {
+            let replacement = if first == 'a' { 'b' } else { 'a' };
+            let mut out = String::with_capacity(text.len() + 1);
+            out.push(replacement);
+            out.extend(text.chars().skip(1));
+            out
+        }
+    }
+}
+
 fn replay_cases(binary: &Path, cwd: &Path, cases: &[Case]) -> Result<ReplayReport, String> {
     let mut outcomes = Vec::with_capacity(cases.len());
     let mut matched = 0usize;
@@ -648,6 +669,980 @@ pub fn cmd_diff(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
         replay_json(&manifest.unit, &report)
     } else {
         replay_human(&manifest.unit, &report, opts.all)
+    };
+    Ok((passed, text))
+}
+
+const MAX_SHRUNK_FAILURES: usize = 8;
+const MUTANT_CASE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Calibrate the replay comparator: real recorded answers must be accepted and
+/// deterministic alterations of every expected stdout/exit code must be
+/// rejected. Fails when the port does not match the recording or a corrupted
+/// expectation would still be accepted.
+pub fn cmd_canary(opts: &Options, raw_unit: &str) -> Result<(bool, String), String> {
+    let (paths, manifest) = load_unit(&opts.cwd, raw_unit)?;
+    let cases = load_cases(&paths.cases)?;
+    validate_recorded(&cases)?;
+    let binary = ensure_built(&paths, &manifest)?;
+    let report = replay_cases(&binary, &opts.cwd, &cases)?;
+    let total = report.outcomes.len();
+    let mut accepted = 0usize;
+    let mut altered_rejected = 0usize;
+    let mut altered_exit_rejected = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+    for outcome in &report.outcomes {
+        if !answers_match(
+            &outcome.expected,
+            outcome.expected_exit,
+            &outcome.got,
+            outcome.got_exit,
+        ) {
+            failures.push(format!(
+                "case '{}': recorded answer does not match the current port (run `blood-anything diff {}`)",
+                outcome.id, manifest.unit
+            ));
+            continue;
+        }
+        accepted += 1;
+        let altered = altered_answer(&outcome.expected);
+        if altered != outcome.got
+            && !answers_match(
+                &altered,
+                outcome.expected_exit,
+                &outcome.got,
+                outcome.got_exit,
+            )
+        {
+            altered_rejected += 1;
+        } else {
+            failures.push(format!(
+                "case '{}': comparator accepted an altered stdout expectation",
+                outcome.id
+            ));
+        }
+        let altered_exit = if outcome.expected_exit == 0 { 1 } else { 0 };
+        if altered_exit != outcome.got_exit
+            && !answers_match(
+                &outcome.expected,
+                altered_exit,
+                &outcome.got,
+                outcome.got_exit,
+            )
+        {
+            altered_exit_rejected += 1;
+        } else {
+            failures.push(format!(
+                "case '{}': comparator accepted an altered exit expectation",
+                outcome.id
+            ));
+        }
+    }
+    let passed = failures.is_empty()
+        && total > 0
+        && accepted == total
+        && altered_rejected == total
+        && altered_exit_rejected == total;
+    let _ = crate::audit::append_event(
+        &opts.cwd,
+        "canary",
+        Some(&manifest.unit),
+        if passed { "pass" } else { "fail" },
+        &format!(
+            "{accepted}/{total} real accepted, {altered_rejected}/{total} altered output rejected, {altered_exit_rejected}/{total} altered exit rejected"
+        ),
+    );
+    let failures_json = Json::Array(failures.iter().cloned().map(Json::Str).collect());
+    let text = if opts.json {
+        Json::object(vec![
+            ("schema", Json::Int(1)),
+            ("unit", Json::string(&manifest.unit)),
+            ("passed", Json::Bool(passed)),
+            ("cases", Json::Int(i64::try_from(total).unwrap_or(i64::MAX))),
+            (
+                "accepted",
+                Json::Int(i64::try_from(accepted).unwrap_or(i64::MAX)),
+            ),
+            (
+                "altered_rejected",
+                Json::Int(i64::try_from(altered_rejected).unwrap_or(i64::MAX)),
+            ),
+            (
+                "altered_exit_rejected",
+                Json::Int(i64::try_from(altered_exit_rejected).unwrap_or(i64::MAX)),
+            ),
+            ("failures", failures_json),
+        ])
+        .to_compact_string()
+    } else if passed {
+        format!(
+            "canary '{}': {total}/{total} real answers accepted; {total}/{total} altered outputs and {total}/{total} altered exit codes rejected",
+            manifest.unit
+        )
+    } else {
+        let mut out = format!(
+            "canary '{}': FAIL ({accepted}/{total} real accepted, {altered_rejected}/{total} altered output rejected, {altered_exit_rejected}/{total} altered exit rejected)\n",
+            manifest.unit
+        );
+        for failure in failures.iter().take(10) {
+            out.push_str(&format!("  {failure}\n"));
+        }
+        out
+    };
+    Ok((passed, text))
+}
+
+fn shrink_mismatch_input(
+    command: &str,
+    binary: &Path,
+    cwd: &Path,
+    args: &[String],
+    input: &str,
+    budget: usize,
+) -> crate::shrink::ShrinkResult {
+    shrink_with(input, budget, |candidate| {
+        let original = run_shell(command, args, cwd, candidate.as_bytes());
+        let port = run_program(binary, args, cwd, candidate.as_bytes());
+        match (original, port) {
+            (Ok(original), Ok(port)) => !answers_match(
+                &original.stdout_str(),
+                original.exit_code(),
+                &port.stdout_str(),
+                port.exit_code(),
+            ),
+            _ => false,
+        }
+    })
+}
+
+/// Minimize one known-failing stdin input while preserving the mismatch.
+pub fn cmd_shrink(opts: &Options, raw_unit: &str) -> Result<(bool, String), String> {
+    let (paths, manifest) = load_unit(&opts.cwd, raw_unit)?;
+    let input = opts
+        .input
+        .as_deref()
+        .ok_or_else(|| "shrink requires --input <text>".to_string())?;
+    let cases = load_cases(&paths.cases)?;
+    if cases.is_empty() {
+        return Err(format!(
+            "shrink requires at least one recorded case in {} to take argument values from",
+            paths.cases.display()
+        ));
+    }
+    validate_recorded(&cases)?;
+    let command = opts
+        .cmd
+        .clone()
+        .or_else(|| manifest.original_cmd.clone())
+        .ok_or_else(|| {
+            format!(
+                "shrink requires an original command for '{}'; pass --cmd or record with --cmd",
+                manifest.unit
+            )
+        })?;
+    let binary = ensure_built(&paths, &manifest)?;
+    let args = cases[0].args.clone();
+    let original = run_shell(&command, &args, &opts.cwd, input.as_bytes())?;
+    let port = run_program(&binary, &args, &opts.cwd, input.as_bytes())?;
+    if answers_match(
+        &original.stdout_str(),
+        original.exit_code(),
+        &port.stdout_str(),
+        port.exit_code(),
+    ) {
+        let text = if opts.json {
+            Json::object(vec![
+                ("schema", Json::Int(1)),
+                ("unit", Json::string(&manifest.unit)),
+                ("passed", Json::Bool(false)),
+                ("mismatch", Json::Bool(false)),
+                ("input", Json::string(input)),
+            ])
+            .to_compact_string()
+        } else {
+            format!(
+                "shrink '{}': input already matches between original and port; nothing to minimize",
+                manifest.unit
+            )
+        };
+        return Ok((false, text));
+    }
+    let budget = opts.budget.unwrap_or(64);
+    let result = shrink_with(input, budget, |candidate| {
+        let original = run_shell(&command, &args, &opts.cwd, candidate.as_bytes());
+        let port = run_program(&binary, &args, &opts.cwd, candidate.as_bytes());
+        match (original, port) {
+            (Ok(original), Ok(port)) => !answers_match(
+                &original.stdout_str(),
+                original.exit_code(),
+                &port.stdout_str(),
+                port.exit_code(),
+            ),
+            _ => false,
+        }
+    });
+    let improved = result.improved();
+    let minimized_original = run_shell(&command, &args, &opts.cwd, result.input.as_bytes())?;
+    let minimized_port = run_program(&binary, &args, &opts.cwd, result.input.as_bytes())?;
+    if answers_match(
+        &minimized_original.stdout_str(),
+        minimized_original.exit_code(),
+        &minimized_port.stdout_str(),
+        minimized_port.exit_code(),
+    ) {
+        return Ok((
+            false,
+            format!(
+                "shrink '{}': minimized input no longer reproduces a mismatch (is the program deterministic?)",
+                manifest.unit
+            ),
+        ));
+    }
+    let signature = classify_mismatch(
+        &minimized_original.stdout_str(),
+        &minimized_port.stdout_str(),
+        minimized_original.exit_code(),
+        minimized_port.exit_code(),
+    );
+    let _ = crate::audit::append_event(
+        &opts.cwd,
+        "shrink",
+        Some(&manifest.unit),
+        "ok",
+        &format!(
+            "{} -> {} chars in {} trials",
+            result.initial_chars, result.final_chars, result.trials
+        ),
+    );
+    let text = if opts.json {
+        let mut entries = vec![
+            ("schema", Json::Int(1)),
+            ("unit", Json::string(&manifest.unit)),
+            ("passed", Json::Bool(true)),
+            ("mismatch", Json::Bool(true)),
+            ("improved", Json::Bool(improved)),
+            ("original_input", Json::string(input)),
+            ("minimized_input", Json::string(&result.input)),
+            (
+                "initial_chars",
+                Json::Int(i64::try_from(result.initial_chars).unwrap_or(i64::MAX)),
+            ),
+            (
+                "final_chars",
+                Json::Int(i64::try_from(result.final_chars).unwrap_or(i64::MAX)),
+            ),
+            (
+                "trials",
+                Json::Int(i64::try_from(result.trials).unwrap_or(i64::MAX)),
+            ),
+            ("budget_exhausted", Json::Bool(result.budget_exhausted)),
+            (
+                "original_output",
+                Json::string(minimized_original.stdout_str()),
+            ),
+            ("port_output", Json::string(minimized_port.stdout_str())),
+            (
+                "original_exit_code",
+                Json::Int(i64::from(minimized_original.exit_code())),
+            ),
+            (
+                "port_exit_code",
+                Json::Int(i64::from(minimized_port.exit_code())),
+            ),
+            ("group", Json::string(&signature.id)),
+            ("category", Json::string(signature.category)),
+            ("mismatch_detail", signature_json(&signature)),
+        ];
+        if result.budget_exhausted {
+            entries.push((
+                "note",
+                Json::string("shrink budget exhausted before reaching a minimum"),
+            ));
+        }
+        Json::object(entries).to_compact_string()
+    } else {
+        let mut out = format!(
+            "shrink '{}': reduced input from {} to {} chars in {} trial(s){}\n",
+            manifest.unit,
+            result.initial_chars,
+            result.final_chars,
+            result.trials,
+            if result.budget_exhausted {
+                " (budget exhausted)"
+            } else {
+                ""
+            }
+        );
+        out.push_str(&format!(
+            "  minimized input: \"{}\"{}\n  original exit {} output \"{}\"\n  port     exit {} output \"{}\"\n  mismatch group {} [{}]\n",
+            preview(&result.input, 120),
+            if improved { "" } else { " (no shorter counterexample found)" },
+            minimized_original.exit_code(),
+            preview(&minimized_original.stdout_str(), 120),
+            minimized_port.exit_code(),
+            preview(&minimized_port.stdout_str(), 120),
+            signature.id,
+            signature.category
+        ));
+        out
+    };
+    Ok((true, text))
+}
+
+/// Run an extra cases file against the original and port without rebasing the
+/// recording. `--keep` appends port mismatches as `source=challenge` cases.
+pub fn cmd_challenge(opts: &Options, raw_unit: &str) -> Result<(bool, String), String> {
+    let (paths, manifest) = load_unit(&opts.cwd, raw_unit)?;
+    let cases_file = opts.cases_file.as_ref().ok_or_else(|| {
+        "challenge requires --cases <file> (or a cases file positional argument)".to_string()
+    })?;
+    let provided = load_cases(cases_file)?;
+    if provided.is_empty() {
+        return Err(format!(
+            "challenge cases file {} contains no cases",
+            cases_file.display()
+        ));
+    }
+    let command = opts.cmd.clone().or_else(|| manifest.original_cmd.clone());
+    if command.is_none() && provided.iter().any(|case| case.expected.is_none()) {
+        return Err(format!(
+            "challenge cases without \"expected\" require an original command for '{}'; record with --cmd or pass --cmd",
+            manifest.unit
+        ));
+    }
+    let binary = ensure_built(&paths, &manifest)?;
+    let mut outcomes: Vec<CaseOutcome> = Vec::with_capacity(provided.len());
+    let mut failures_json: Vec<Json> = Vec::new();
+    let mut regression_cases: Vec<Case> = Vec::new();
+    let mut matched = 0usize;
+
+    for raw_case in &provided {
+        let declared_expected = raw_case.expected.as_deref();
+        let declared_exit = raw_case.expected_exit_code();
+        let live_original = if let Some(cmd) = &command {
+            Some(
+                run_shell(cmd, &raw_case.args, &opts.cwd, raw_case.input.as_bytes()).map_err(
+                    |err| {
+                        format!(
+                            "failed to run original command for challenge case '{}': {err}",
+                            raw_case.id
+                        )
+                    },
+                )?,
+            )
+        } else {
+            None
+        };
+
+        let (mut reference_output, mut reference_exit) = match declared_expected {
+            Some(expected) => {
+                if let Some(live) = &live_original
+                    && !answers_match(
+                        expected,
+                        declared_exit,
+                        &live.stdout_str(),
+                        live.exit_code(),
+                    )
+                {
+                    let signature = classify_mismatch(
+                        expected,
+                        &live.stdout_str(),
+                        declared_exit,
+                        live.exit_code(),
+                    );
+                    failures_json.push(Json::object(vec![
+                        ("id", Json::string(&raw_case.id)),
+                        ("kind", Json::string("baseline")),
+                        ("input", Json::string(&raw_case.input)),
+                        ("expected", Json::string(expected)),
+                        ("got", Json::string(live.stdout_str())),
+                        ("expected_exit_code", Json::Int(i64::from(declared_exit))),
+                        ("got_exit_code", Json::Int(i64::from(live.exit_code()))),
+                        (
+                            "args",
+                            Json::Array(raw_case.args.iter().cloned().map(Json::Str).collect()),
+                        ),
+                        ("group", Json::string(&signature.id)),
+                        ("category", Json::string(signature.category)),
+                        ("mismatch", signature_json(&signature)),
+                    ]));
+                    outcomes.push(CaseOutcome {
+                        id: raw_case.id.clone(),
+                        passed: false,
+                        expected: expected.to_string(),
+                        got: live.stdout_str(),
+                        expected_exit: declared_exit,
+                        got_exit: live.exit_code(),
+                        args: raw_case.args.clone(),
+                        signature: Some(signature),
+                    });
+                    continue;
+                }
+                (expected.to_string(), declared_exit)
+            }
+            None => {
+                let Some(live) = live_original.as_ref() else {
+                    return Err(format!(
+                        "challenge case '{}' has no expected output and no original command is set",
+                        raw_case.id
+                    ));
+                };
+                (live.stdout_str(), live.exit_code())
+            }
+        };
+
+        let port_cap = run_program(
+            &binary,
+            &raw_case.args,
+            &opts.cwd,
+            raw_case.input.as_bytes(),
+        )
+        .map_err(|err| {
+            format!(
+                "failed to run port binary for challenge case '{}': {err}",
+                raw_case.id
+            )
+        })?;
+        let mut got = port_cap.stdout_str();
+        let mut got_exit = port_cap.exit_code();
+        if answers_match(&reference_output, reference_exit, &got, got_exit) {
+            matched += 1;
+            outcomes.push(CaseOutcome {
+                id: raw_case.id.clone(),
+                passed: true,
+                expected: reference_output,
+                got,
+                expected_exit: reference_exit,
+                got_exit,
+                args: raw_case.args.clone(),
+                signature: None,
+            });
+            continue;
+        }
+
+        let mut effective_input = raw_case.input.clone();
+        let mut shrink_trials: Option<usize> = None;
+        let mut shrink_budget_exhausted = false;
+        if opts.shrink
+            && failures_json.len() < MAX_SHRUNK_FAILURES
+            && let Some(cmd) = &command
+        {
+            let budget = opts.budget.unwrap_or(32);
+            let shrunk = shrink_mismatch_input(
+                cmd,
+                &binary,
+                &opts.cwd,
+                &raw_case.args,
+                &raw_case.input,
+                budget,
+            );
+            if shrunk.trials > 0
+                && let (Ok(src), Ok(dst)) = (
+                    run_shell(cmd, &raw_case.args, &opts.cwd, shrunk.input.as_bytes()),
+                    run_program(&binary, &raw_case.args, &opts.cwd, shrunk.input.as_bytes()),
+                )
+                && !answers_match(
+                    &src.stdout_str(),
+                    src.exit_code(),
+                    &dst.stdout_str(),
+                    dst.exit_code(),
+                )
+            {
+                effective_input = shrunk.input;
+                reference_output = src.stdout_str();
+                reference_exit = src.exit_code();
+                got = dst.stdout_str();
+                got_exit = dst.exit_code();
+                shrink_trials = Some(shrunk.trials);
+                shrink_budget_exhausted = shrunk.budget_exhausted;
+            }
+        }
+
+        let signature = classify_mismatch(&reference_output, &got, reference_exit, got_exit);
+        let mut entries: Vec<(&str, Json)> = vec![
+            ("id", Json::string(&raw_case.id)),
+            ("kind", Json::string("port")),
+            ("input", Json::string(&effective_input)),
+            ("expected", Json::string(&reference_output)),
+            ("got", Json::string(&got)),
+            ("expected_exit_code", Json::Int(i64::from(reference_exit))),
+            ("got_exit_code", Json::Int(i64::from(got_exit))),
+            (
+                "args",
+                Json::Array(raw_case.args.iter().cloned().map(Json::Str).collect()),
+            ),
+            ("group", Json::string(&signature.id)),
+            ("category", Json::string(signature.category)),
+            ("mismatch", signature_json(&signature)),
+        ];
+        if let Some(trials) = shrink_trials {
+            entries.push(("original_input", Json::string(&raw_case.input)));
+            entries.push((
+                "shrink_trials",
+                Json::Int(i64::try_from(trials).unwrap_or(i64::MAX)),
+            ));
+            entries.push((
+                "shrink_budget_exhausted",
+                Json::Bool(shrink_budget_exhausted),
+            ));
+        }
+        failures_json.push(Json::object(entries));
+        outcomes.push(CaseOutcome {
+            id: raw_case.id.clone(),
+            passed: false,
+            expected: reference_output.clone(),
+            got,
+            expected_exit: reference_exit,
+            got_exit,
+            args: raw_case.args.clone(),
+            signature: Some(signature),
+        });
+        regression_cases.push(Case {
+            id: raw_case.id.clone(),
+            input: effective_input,
+            args: raw_case.args.clone(),
+            expected: Some(reference_output),
+            exit_code: Some(reference_exit),
+            source: Some("challenge".to_string()),
+        });
+    }
+
+    let mut kept = 0usize;
+    let mut provenance_updated = false;
+    if opts.keep && !regression_cases.is_empty() {
+        let mut recorded_cases = load_cases(&paths.cases).unwrap_or_default();
+        let integrity_was_ok = check_integrity(&opts.cwd, &paths, &manifest, &recorded_cases).ok()
+            || check_integrity_ignoring_file(
+                &opts.cwd,
+                &paths,
+                &manifest,
+                &recorded_cases,
+                cases_file,
+            )
+            .ok();
+        kept = merge_cases(&mut recorded_cases, regression_cases);
+        if kept > 0 {
+            write_cases(&paths.cases, &recorded_cases)?;
+            if integrity_was_ok {
+                write_recording_meta(&opts.cwd, &paths, &manifest, &recorded_cases, VERSION)?;
+                provenance_updated = true;
+            }
+        }
+    }
+
+    let failed = failures_json.len();
+    let total = provided.len();
+    let passed = failed == 0 && matched == total;
+    let groups = mismatch_groups(&outcomes);
+    let groups_json = Json::Array(
+        groups
+            .iter()
+            .map(|group| {
+                Json::object(vec![
+                    ("id", Json::string(&group.id)),
+                    ("category", Json::string(group.category)),
+                    (
+                        "count",
+                        Json::Int(i64::try_from(group.count).unwrap_or(i64::MAX)),
+                    ),
+                    ("first_case", Json::string(&group.first_case)),
+                ])
+            })
+            .collect(),
+    );
+    let report = Json::object(vec![
+        ("schema", Json::Int(1)),
+        ("unit", Json::string(&manifest.unit)),
+        ("passed", Json::Bool(passed)),
+        ("cases_file", Json::string(cases_file.display().to_string())),
+        (
+            "checked",
+            Json::Int(i64::try_from(total).unwrap_or(i64::MAX)),
+        ),
+        (
+            "matched",
+            Json::Int(i64::try_from(matched).unwrap_or(i64::MAX)),
+        ),
+        (
+            "failed",
+            Json::Int(i64::try_from(failed).unwrap_or(i64::MAX)),
+        ),
+        ("kept", Json::Int(i64::try_from(kept).unwrap_or(i64::MAX))),
+        ("provenance_updated", Json::Bool(provenance_updated)),
+        ("original_cmd", Json::opt_string(command.as_deref())),
+        ("groups", groups_json),
+        ("failures", Json::Array(failures_json.clone())),
+    ]);
+    let _ = write_file_atomic(
+        &receipt_dir(&paths).join("last-challenge.json"),
+        &format!("{}\n", report.to_pretty_string()),
+    );
+    let _ = crate::audit::append_event(
+        &opts.cwd,
+        "challenge",
+        Some(&manifest.unit),
+        if passed { "pass" } else { "fail" },
+        &format!(
+            "{matched}/{total} cases matched (kept {kept}, provenance_updated={provenance_updated})"
+        ),
+    );
+
+    let text = if opts.json {
+        report.to_compact_string()
+    } else {
+        let mut out = format!(
+            "challenge '{}': {matched}/{total} cases matched\n",
+            manifest.unit
+        );
+        for failure in failures_json.iter().take(10) {
+            let id = failure.get_str("id").unwrap_or("?");
+            let kind = failure.get_str("kind").unwrap_or("port");
+            let input = failure.get_str("input").unwrap_or("");
+            let expected = failure.get_str("expected").unwrap_or("");
+            let got = failure.get_str("got").unwrap_or("");
+            let eexit = failure.get_i64("expected_exit_code").unwrap_or(-1);
+            let gexit = failure.get_i64("got_exit_code").unwrap_or(-1);
+            let group = failure.get_str("group").unwrap_or("?");
+            let category = failure.get_str("category").unwrap_or("content");
+            if kind == "baseline" {
+                out.push_str(&format!(
+                    "  BASELINE [{group} {category}] case '{id}' input \"{}\": expected exit {eexit} \"{}\", original exit {gexit} \"{}\"\n",
+                    preview(input, 80),
+                    preview(expected, 80),
+                    preview(got, 80)
+                ));
+            } else {
+                out.push_str(&format!(
+                    "  MISMATCH [{group} {category}] case '{id}' input \"{}\": expected exit {eexit} \"{}\", port exit {gexit} \"{}\"\n",
+                    preview(input, 80),
+                    preview(expected, 80),
+                    preview(got, 80)
+                ));
+            }
+            if let Some(orig) = failure.get_str("original_input") {
+                out.push_str(&format!(
+                    "    shrunk from \"{}\" in {} trial(s)\n",
+                    preview(orig, 60),
+                    failure.get_i64("shrink_trials").unwrap_or(0)
+                ));
+            }
+            if let Some(diff) = failure.get("mismatch").and_then(|m| m.get("first_diff")) {
+                out.push_str(&format!(
+                    "    first diff at line {}, column {} ({}) {}\n",
+                    diff.get_i64("line").unwrap_or(0),
+                    diff.get_i64("column").unwrap_or(0),
+                    diff.get_str("kind").unwrap_or("?"),
+                    diff.get_str("context").unwrap_or("")
+                ));
+            }
+        }
+        if failed > 10 {
+            out.push_str(&format!("  ... {} more mismatch(es)\n", failed - 10));
+        }
+        if kept > 0 {
+            out.push_str(&format!(
+                "  kept {kept} failing case(s) in {} (source=challenge)\n",
+                paths.cases.display()
+            ));
+        }
+        if provenance_updated {
+            out.push_str("  updated recorded-from.json for the appended regression cases\n");
+        }
+        out
+    };
+    Ok((passed, text))
+}
+
+fn copy_unit_for_mutant(src: &Path, dst: &Path) -> Result<(), String> {
+    if dst.exists() {
+        fs::remove_dir_all(dst)
+            .map_err(|err| format!("failed to clear {}: {err}", dst.display()))?;
+    }
+    fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+        fs::create_dir_all(dst)
+            .map_err(|err| format!("failed to create {}: {err}", dst.display()))?;
+        let entries =
+            fs::read_dir(src).map_err(|err| format!("failed to read {}: {err}", src.display()))?;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if matches!(
+                name_str.as_ref(),
+                "target" | "dist" | ".blood-anything" | "cases" | ".git"
+            ) || matches!(
+                name_str.as_ref(),
+                "recorded-from.json" | "REPORT.md" | "shadow-report.json" | "shadow-report.md"
+            ) {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            let src_path = entry.path();
+            let dst_path = dst.join(&name);
+            if file_type.is_dir() {
+                copy_recursive(&src_path, &dst_path)?;
+            } else if file_type.is_file() {
+                fs::copy(&src_path, &dst_path)
+                    .map_err(|err| format!("failed to copy {}: {err}", src_path.display()))?;
+            }
+        }
+        Ok(())
+    }
+    copy_recursive(src, dst)
+}
+
+/// Mutation-test the port: compile one small operator edit at a time in a
+/// temporary copy of the unit and replay the recorded cases against it.
+pub fn cmd_mutate(opts: &Options, raw_unit: &str) -> Result<(bool, String), String> {
+    let (paths, manifest) = load_unit(&opts.cwd, raw_unit)?;
+    let cases = load_cases(&paths.cases)?;
+    validate_recorded(&cases)?;
+    let compiler = crate::blood::require_compiler()?;
+    let source = fs::read_to_string(&paths.source)
+        .map_err(|err| format!("failed to read {}: {err}", paths.source.display()))?;
+    let limit = opts.limit.unwrap_or(8).min(100);
+    let (mutations, truncated) = plan_mutations(&source, limit);
+    let planned = mutations.len();
+    let _ = fs::remove_dir_all(paths.target.join("mutants"));
+    if mutations.is_empty() {
+        let clean = false;
+        let passed = !opts.strict;
+        let report = Json::object(vec![
+            ("schema", Json::Int(1)),
+            ("unit", Json::string(&manifest.unit)),
+            ("strict", Json::Bool(opts.strict)),
+            ("limit", Json::Int(i64::try_from(limit).unwrap_or(i64::MAX))),
+            ("planned", Json::Int(0)),
+            ("truncated", Json::Bool(false)),
+            ("killed", Json::Int(0)),
+            ("survived", Json::Int(0)),
+            ("inconclusive", Json::Int(0)),
+            ("clean", Json::Bool(clean)),
+            ("passed", Json::Bool(passed)),
+            ("mutations", Json::Array(Vec::new())),
+        ]);
+        let text = if opts.json {
+            report.to_compact_string()
+        } else {
+            format!(
+                "mutate '{}': no mutable operators found in {}",
+                manifest.unit, manifest.source
+            )
+        };
+        return Ok((passed, text));
+    }
+
+    let mutants_root = std::path::absolute(paths.target.join("mutants"))
+        .unwrap_or_else(|_| paths.target.join("mutants"));
+    fs::create_dir_all(&mutants_root)
+        .map_err(|err| format!("failed to create {}: {err}", mutants_root.display()))?;
+    let mut results: Vec<Json> = Vec::with_capacity(mutations.len());
+    let mut killed = 0usize;
+    let mut survived = 0usize;
+    let mut inconclusive = 0usize;
+
+    for (idx, mutation) in mutations.iter().enumerate() {
+        let mutant_dir = mutants_root.join(format!("m{idx}"));
+        let mutated_source = mutation.apply(&source).build();
+        let (status, detail, detected_by): (&str, String, Option<String>) = match mutated_source {
+            None => (
+                "inconclusive",
+                "mutation offsets no longer align with source".to_string(),
+                None,
+            ),
+            Some(mutated_source) => {
+                let build_result: Result<PathBuf, String> = (|| {
+                    copy_unit_for_mutant(&paths.dir, &mutant_dir)?;
+                    write_file_atomic(&mutant_dir.join(&manifest.source), &mutated_source)?;
+                    let mutant_binary = mutant_dir.join("target").join("mutant-bin");
+                    if let Some(parent) = mutant_binary.parent() {
+                        fs::create_dir_all(parent).map_err(|err| {
+                            format!("failed to create {}: {err}", parent.display())
+                        })?;
+                    }
+                    let args = vec![
+                        "build".to_string(),
+                        manifest.entry.clone(),
+                        "-o".to_string(),
+                        mutant_binary.to_string_lossy().into_owned(),
+                    ];
+                    let captured = run_program(&compiler.path, &args, &mutant_dir, &[])?;
+                    if !captured.success {
+                        return Err(format!(
+                            "blood build failed: {}",
+                            limit_detail(&captured.diagnostic(), 240)
+                        ));
+                    }
+                    if !mutant_binary.is_file() {
+                        return Err("blood build produced no binary".to_string());
+                    }
+                    Ok(mutant_binary)
+                })();
+                match build_result {
+                    Err(err) => ("inconclusive", err, None),
+                    Ok(binary) => {
+                        let mut killed_by: Option<(String, Option<MismatchSignature>, bool)> = None;
+                        let mut run_error: Option<String> = None;
+                        for case in &cases {
+                            let Ok(expected) = case.expected_output() else {
+                                run_error =
+                                    Some(format!("case '{}' has no expected output", case.id));
+                                break;
+                            };
+                            let expected_exit = case.expected_exit_code();
+                            match run_program_with_timeout(
+                                &binary,
+                                &case.args,
+                                &opts.cwd,
+                                case.input.as_bytes(),
+                                MUTANT_CASE_TIMEOUT,
+                            ) {
+                                Ok(captured) => {
+                                    if captured.timed_out {
+                                        killed_by = Some((case.id.clone(), None, true));
+                                        break;
+                                    }
+                                    let got = captured.stdout_str();
+                                    let got_exit = captured.exit_code();
+                                    if !answers_match(expected, expected_exit, &got, got_exit) {
+                                        let signature = classify_mismatch(
+                                            expected,
+                                            &got,
+                                            expected_exit,
+                                            got_exit,
+                                        );
+                                        killed_by = Some((case.id.clone(), Some(signature), false));
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    run_error = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some((case_id, signature, timed_out)) = killed_by {
+                            let detail = match (timed_out, signature) {
+                                (true, _) => format!(
+                                    "detected by case '{case_id}' (timed out after {}s)",
+                                    MUTANT_CASE_TIMEOUT.as_secs()
+                                ),
+                                (false, Some(signature)) => format!(
+                                    "detected by case '{case_id}' (group {} [{}])",
+                                    signature.id, signature.category
+                                ),
+                                (false, None) => format!("detected by case '{case_id}'"),
+                            };
+                            ("killed", detail, Some(case_id))
+                        } else if let Some(err) = run_error {
+                            ("inconclusive", err, None)
+                        } else {
+                            (
+                                "survived",
+                                "all recorded cases matched the mutant".to_string(),
+                                None,
+                            )
+                        }
+                    }
+                }
+            }
+        };
+        match status {
+            "killed" => killed += 1,
+            "survived" => survived += 1,
+            _ => inconclusive += 1,
+        }
+        let mut entry = vec![
+            ("index", Json::Int(i64::try_from(idx).unwrap_or(i64::MAX))),
+            (
+                "line",
+                Json::Int(i64::try_from(mutation.line).unwrap_or(i64::MAX)),
+            ),
+            (
+                "column",
+                Json::Int(i64::try_from(mutation.column).unwrap_or(i64::MAX)),
+            ),
+            ("from", Json::string(&mutation.from)),
+            ("to", Json::string(&mutation.to)),
+            ("operator", Json::string(mutation.label)),
+            ("description", Json::string(mutation.description())),
+            ("status", Json::string(status)),
+            ("detail", Json::string(&detail)),
+        ];
+        if let Some(case_id) = detected_by {
+            entry.push(("detected_by", Json::string(case_id)));
+        }
+        results.push(Json::object(entry));
+        let _ = fs::remove_dir_all(&mutant_dir);
+    }
+    let _ = fs::remove_dir_all(&mutants_root);
+
+    let clean = killed > 0 && survived == 0 && inconclusive == 0;
+    let passed = !opts.strict || clean;
+    let _ = crate::audit::append_event(
+        &opts.cwd,
+        "mutate",
+        Some(&manifest.unit),
+        if clean { "pass" } else { "fail" },
+        &format!(
+            "{planned} planned, {killed} killed, {survived} survived, {inconclusive} inconclusive"
+        ),
+    );
+    let report = Json::object(vec![
+        ("schema", Json::Int(1)),
+        ("unit", Json::string(&manifest.unit)),
+        ("strict", Json::Bool(opts.strict)),
+        ("limit", Json::Int(i64::try_from(limit).unwrap_or(i64::MAX))),
+        (
+            "planned",
+            Json::Int(i64::try_from(planned).unwrap_or(i64::MAX)),
+        ),
+        ("truncated", Json::Bool(truncated)),
+        (
+            "killed",
+            Json::Int(i64::try_from(killed).unwrap_or(i64::MAX)),
+        ),
+        (
+            "survived",
+            Json::Int(i64::try_from(survived).unwrap_or(i64::MAX)),
+        ),
+        (
+            "inconclusive",
+            Json::Int(i64::try_from(inconclusive).unwrap_or(i64::MAX)),
+        ),
+        ("clean", Json::Bool(clean)),
+        ("passed", Json::Bool(passed)),
+        ("mutations", Json::Array(results.clone())),
+    ]);
+    let _ = write_file_atomic(
+        &receipt_dir(&paths).join("last-mutate.json"),
+        &format!("{}\n", report.to_pretty_string()),
+    );
+    let text = if opts.json {
+        report.to_compact_string()
+    } else {
+        let mut out = format!(
+            "mutate '{}': {planned} mutant(s) ({killed} killed, {survived} survived, {inconclusive} inconclusive){}\n",
+            manifest.unit,
+            if truncated { " [limit reached]" } else { "" }
+        );
+        for entry in &results {
+            let status = entry.get_str("status").unwrap_or("?").to_ascii_uppercase();
+            out.push_str(&format!(
+                "  [{status}] line {}:{} {} -> {} ({})\n    {}\n",
+                entry.get_i64("line").unwrap_or(0),
+                entry.get_i64("column").unwrap_or(0),
+                entry.get_str("from").unwrap_or("?"),
+                entry.get_str("to").unwrap_or("?"),
+                entry.get_str("operator").unwrap_or(""),
+                entry.get_str("detail").unwrap_or("")
+            ));
+        }
+        out
     };
     Ok((passed, text))
 }
@@ -993,8 +1988,9 @@ pub fn run_gate(opts: &Options, raw_unit: &str) -> Result<GateReport, String> {
 
     let mut matched = 0usize;
     let total = recorded.len();
+    let port_binary = std::path::absolute(&paths.binary).unwrap_or_else(|_| paths.binary.clone());
     if build_ok && cases_ok {
-        match replay_cases(&paths.binary, &opts.cwd, &recorded) {
+        match replay_cases(&port_binary, &opts.cwd, &recorded) {
             Ok(report) => {
                 matched = report.matched;
                 if report.passed() {
@@ -1072,7 +2068,7 @@ pub fn run_gate(opts: &Options, raw_unit: &str) -> Result<GateReport, String> {
             let count = opts.iterations.unwrap_or(16).min(1000);
             let seed = opts.seed.unwrap_or(0x00b1_00d5_eed0_0001);
             differential_seed = Some(seed);
-            match differential_check(command, &opts.cwd, &paths.binary, &recorded, count, seed) {
+            match differential_check(command, &opts.cwd, &port_binary, &recorded, count, seed) {
                 Ok((checked, matched_diff, failure)) => {
                     differential_checked = checked;
                     differential_matched = matched_diff;
@@ -1123,6 +2119,7 @@ pub fn run_gate(opts: &Options, raw_unit: &str) -> Result<GateReport, String> {
         cases_sha256,
         recording_status: recording_status.clone(),
         compiler: compiler.as_ref().map(|c| c.describe()),
+        verifier_sha256: current_verifier_sha256(),
         matched,
         total,
         differential_seed,
@@ -1314,13 +2311,42 @@ pub fn cmd_fuzz(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
     let mut matched = 0usize;
     for (idx, input) in inputs.iter().enumerate() {
         let case_args = &cases[idx % cases.len()].args;
-        let original = run_shell(&command, case_args, &opts.cwd, input.as_bytes())?;
-        let port = run_program(&binary, case_args, &opts.cwd, input.as_bytes())?;
-        let same_output = original.stdout == port.stdout;
-        let same_exit = original.exit_code() == port.exit_code();
-        if same_output && same_exit {
+        let mut original = run_shell(&command, case_args, &opts.cwd, input.as_bytes())?;
+        let mut port = run_program(&binary, case_args, &opts.cwd, input.as_bytes())?;
+        if answers_match(
+            &original.stdout_str(),
+            original.exit_code(),
+            &port.stdout_str(),
+            port.exit_code(),
+        ) {
             matched += 1;
         } else {
+            let mut effective_input = input.clone();
+            let mut shrink_trials: Option<usize> = None;
+            let mut shrink_budget_exhausted = false;
+            if opts.shrink && failures.len() < MAX_SHRUNK_FAILURES {
+                let budget = opts.budget.unwrap_or(32);
+                let shrunk =
+                    shrink_mismatch_input(&command, &binary, &opts.cwd, case_args, input, budget);
+                if shrunk.trials > 0
+                    && let (Ok(src), Ok(dst)) = (
+                        run_shell(&command, case_args, &opts.cwd, shrunk.input.as_bytes()),
+                        run_program(&binary, case_args, &opts.cwd, shrunk.input.as_bytes()),
+                    )
+                    && !answers_match(
+                        &src.stdout_str(),
+                        src.exit_code(),
+                        &dst.stdout_str(),
+                        dst.exit_code(),
+                    )
+                {
+                    effective_input = shrunk.input;
+                    original = src;
+                    port = dst;
+                    shrink_trials = Some(shrunk.trials);
+                    shrink_budget_exhausted = shrunk.budget_exhausted;
+                }
+            }
             let signature = classify_mismatch(
                 &original.stdout_str(),
                 &port.stdout_str(),
@@ -1329,7 +2355,7 @@ pub fn cmd_fuzz(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
             );
             let mut entries = vec![
                 ("index", Json::Int(i64::try_from(idx).unwrap_or(i64::MAX))),
-                ("input", Json::string(input)),
+                ("input", Json::string(&effective_input)),
                 ("original_output", Json::string(original.stdout_str())),
                 ("port_output", Json::string(port.stdout_str())),
                 (
@@ -1340,6 +2366,17 @@ pub fn cmd_fuzz(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
                 ("group", Json::string(&signature.id)),
                 ("category", Json::string(signature.category)),
             ];
+            if let Some(trials) = shrink_trials {
+                entries.push(("original_input", Json::string(input)));
+                entries.push((
+                    "shrink_trials",
+                    Json::Int(i64::try_from(trials).unwrap_or(i64::MAX)),
+                ));
+                entries.push((
+                    "shrink_budget_exhausted",
+                    Json::Bool(shrink_budget_exhausted),
+                ));
+            }
             if let Some(diff) = &signature.first_diff {
                 entries.push((
                     "first_diff",
@@ -1361,7 +2398,7 @@ pub fn cmd_fuzz(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
             if opts.keep {
                 regression_cases.push(Case {
                     id: format!("fuzz-{seed}-{idx}"),
-                    input: input.clone(),
+                    input: effective_input,
                     args: case_args.clone(),
                     expected: Some(original.stdout_str()),
                     exit_code: Some(original.exit_code()),
@@ -1442,6 +2479,18 @@ pub fn cmd_fuzz(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
                 preview(original, 80),
                 preview(port, 80)
             ));
+            if let Some(orig) = failure.get_str("original_input") {
+                out.push_str(&format!(
+                    "    shrunk from \"{}\" in {} trial(s){}\n",
+                    preview(orig, 60),
+                    failure.get_i64("shrink_trials").unwrap_or(0),
+                    if failure.get_bool("shrink_budget_exhausted").unwrap_or(false) {
+                        " (budget exhausted)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
         }
         if failed > 5 {
             out.push_str(&format!("  ... {} more mismatches\n", failed - 5));
@@ -1612,15 +2661,37 @@ pub fn cmd_report(opts: &Options, raw_unit: &str) -> Result<String, String> {
         "\nRe-run `blood-anything gate <unit>` after changing the port or the recording.\n",
     );
     write_file_atomic(&path, &markdown)?;
+    let mut junit_written: Option<PathBuf> = None;
+    if let Some(raw_junit) = &opts.junit {
+        let junit_path = if raw_junit.is_absolute() {
+            raw_junit.clone()
+        } else {
+            opts.cwd.join(raw_junit)
+        };
+        let xml = render_junit(&report);
+        write_file_atomic(&junit_path, &xml)?;
+        junit_written = Some(junit_path);
+    }
     if opts.json {
-        Ok(Json::object(vec![
+        let mut entries = vec![
             ("schema", Json::Int(1)),
             ("unit", Json::string(&report.unit)),
             ("verdict", Json::string(report.verdict())),
             ("passed", Json::Bool(report.passed())),
             ("path", Json::string(path.display().to_string())),
-        ])
-        .to_compact_string())
+        ];
+        if let Some(junit) = &junit_written {
+            entries.push(("junit", Json::string(junit.display().to_string())));
+        }
+        Ok(Json::object(entries).to_compact_string())
+    } else if let Some(junit) = &junit_written {
+        Ok(format!(
+            "Wrote report for '{}' ({}) -> {}\nWrote JUnit XML -> {}",
+            report.unit,
+            report.verdict(),
+            path.display(),
+            junit.display()
+        ))
     } else {
         Ok(format!(
             "Wrote report for '{}' ({}) -> {}",
@@ -1629,6 +2700,66 @@ pub fn cmd_report(opts: &Options, raw_unit: &str) -> Result<String, String> {
             path.display()
         ))
     }
+}
+
+fn xml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() && !matches!(c, '\n' | '\t') => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Render gate checks as a single JUnit testsuite. Failing checks become
+/// `<failure>` elements; skipped checks are recorded as `<skipped>`.
+fn render_junit(report: &GateReport) -> String {
+    let total = report.checks.len();
+    let failures = report
+        .checks
+        .iter()
+        .filter(|check| check.status == CheckStatus::Fail)
+        .count();
+    let skipped = report
+        .checks
+        .iter()
+        .filter(|check| check.status == CheckStatus::Skip)
+        .count();
+    let mut xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"blood-anything:{}\" tests=\"{}\" failures=\"{}\" errors=\"0\" skipped=\"{}\">\n",
+        xml_escape(&report.unit),
+        total,
+        failures,
+        skipped
+    );
+    for check in &report.checks {
+        let classname = format!("blood-anything.{}", report.unit);
+        xml.push_str(&format!(
+            "  <testcase classname=\"{}\" name=\"{}\">",
+            xml_escape(&classname),
+            xml_escape(check.name)
+        ));
+        match check.status {
+            CheckStatus::Pass => xml.push_str("</testcase>\n"),
+            CheckStatus::Fail => xml.push_str(&format!(
+                "<failure message=\"gate check failed\">{}</failure></testcase>\n",
+                xml_escape(&check.detail)
+            )),
+            CheckStatus::Skip => xml.push_str(&format!(
+                "<skipped message=\"{}\" /></testcase>\n",
+                xml_escape(&check.detail)
+            )),
+        }
+    }
+    xml.push_str("</testsuite>\n");
+    xml
 }
 
 pub fn cmd_package(opts: &Options, raw_unit: &str) -> Result<String, String> {
@@ -2423,6 +3554,358 @@ priv fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std
             check_integrity(&dir, &paths, &manifest, &cases).ok(),
             "fuzz --keep should keep valid provenance"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fuzz_shrink_minimizes_failing_inputs() {
+        if find_compiler().is_none() || find_in_path("node").is_none() {
+            eprintln!("skipping: blood compiler or node not installed");
+            return;
+        }
+        let dir = temp_dir("fuzz-shrink");
+        fs::create_dir_all(&dir).unwrap();
+        let opts = Options::for_cwd(dir.to_str().unwrap());
+        cmd_demo(&opts).unwrap();
+        let wrong_port = r#"namespace greet
+
+pub fn port_greet(input: str) -> str {
+    "wrong"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = read_stdin()?
+    std.sys.Stdio.write_out(port_greet(input))?
+    0
+}
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    buf.to_str()?
+}
+"#;
+        write(&dir.join("blood/greet/src/port.blood"), wrong_port);
+        let fuzz_opts = Options {
+            iterations: Some(4),
+            seed: Some(11),
+            shrink: true,
+            budget: Some(8),
+            json: true,
+            ..opts
+        };
+        let (ok, text) = cmd_fuzz(&fuzz_opts, "greet").unwrap();
+        assert!(!ok, "wrong port must fail fuzz");
+        let parsed = crate::json::parse(&text).unwrap();
+        let failures = parsed
+            .get("failures")
+            .and_then(Json::as_array)
+            .unwrap_or(&[]);
+        assert!(!failures.is_empty());
+        let mut saw_non_empty = false;
+        for failure in failures {
+            assert_eq!(failure.get_str("input"), Some(""));
+            assert!(failure.get_i64("shrink_trials").unwrap_or(0) >= 1);
+            let original = failure.get_str("original_input").unwrap_or("");
+            if !original.is_empty() {
+                saw_non_empty = true;
+            }
+        }
+        assert!(saw_non_empty, "expected at least one non-empty fuzz input");
+        assert_eq!(parsed.get_i64("kept"), Some(0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canary_and_mutate_with_real_compiler() {
+        if find_compiler().is_none() || find_in_path("node").is_none() {
+            eprintln!("skipping: blood compiler or node not installed");
+            return;
+        }
+        let dir = temp_dir("mutate");
+        fs::create_dir_all(&dir).unwrap();
+        let opts = Options::for_cwd(dir.to_str().unwrap());
+        write(
+            &dir.join("original.mjs"),
+            "let input = '';\nprocess.stdin.setEncoding('utf8');\nprocess.stdin.on('data', (chunk) => { input += chunk; });\nprocess.stdin.on('end', () => {\n  process.stdout.write(input === 'world' ? 'WORLD!' : input.length === 0 ? 'empty' : input);\n});\n",
+        );
+        cmd_bridge(&opts, "ops").unwrap();
+        let inputs = dir.join("inputs.jsonl");
+        write(
+            &inputs,
+            "{\"id\":\"world\",\"input\":\"world\"}\n{\"id\":\"empty\",\"input\":\"\"}\n{\"id\":\"hello\",\"input\":\"hello\"}\n",
+        );
+        let record_opts = Options {
+            cases_file: Some(inputs),
+            cmd: Some("node original.mjs".to_string()),
+            ..opts.clone()
+        };
+        cmd_record(&record_opts, "ops").unwrap();
+        let port = r#"namespace ops
+
+pub fn port_ops(input: str) -> str {
+    if input == "world" { "WORLD!" } else if input.is_empty() { "empty" } else { input.clone() }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = read_stdin()?
+    std.sys.Stdio.write_out(port_ops(input))?
+    0
+}
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    buf.to_str()?
+}
+"#;
+        write(&dir.join("blood/ops/src/port.blood"), port);
+
+        let canary_opts = Options {
+            json: true,
+            ..opts.clone()
+        };
+        let (canary_ok, canary_text) = cmd_canary(&canary_opts, "ops").unwrap();
+        assert!(canary_ok, "canary failed: {canary_text}");
+        let canary = crate::json::parse(&canary_text).unwrap();
+        let total = canary.get_i64("cases").unwrap_or(0);
+        assert!(total >= 3);
+        assert_eq!(canary.get_i64("accepted"), Some(total));
+        assert_eq!(canary.get_i64("altered_rejected"), Some(total));
+        assert_eq!(canary.get_i64("altered_exit_rejected"), Some(total));
+
+        let mutate_opts = Options {
+            limit: Some(8),
+            strict: true,
+            json: true,
+            ..opts
+        };
+        let (mutate_ok, mutate_text) = cmd_mutate(&mutate_opts, "ops").unwrap();
+        assert!(mutate_ok, "mutate failed: {mutate_text}");
+        let report = crate::json::parse(&mutate_text).unwrap();
+        assert!(report.get_i64("planned").unwrap_or(0) >= 1);
+        assert!(report.get_i64("killed").unwrap_or(0) >= 1);
+        assert_eq!(report.get_i64("survived"), Some(0));
+        assert_eq!(report.get_i64("inconclusive"), Some(0));
+        assert_eq!(report.get_bool("clean"), Some(true));
+        assert_eq!(report.get_bool("passed"), Some(true));
+        let mutations = report
+            .get("mutations")
+            .and_then(Json::as_array)
+            .unwrap_or(&[]);
+        assert!(
+            mutations
+                .iter()
+                .any(|entry| entry.get_str("operator") == Some("equality flip"))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn challenge_compares_without_rebasing_and_keep_appends_regressions() {
+        if find_compiler().is_none() || find_in_path("node").is_none() {
+            eprintln!("skipping: blood compiler or node not installed");
+            return;
+        }
+        let dir = temp_dir("challenge");
+        fs::create_dir_all(&dir).unwrap();
+        let opts = Options::for_cwd(dir.to_str().unwrap());
+        cmd_demo(&opts).unwrap();
+        let cases_path = dir.join("blood/greet/cases/cases.jsonl");
+        let initial_count = load_cases(&cases_path).unwrap().len();
+        // The external cases file lives outside blood/, so challenge --keep
+        // must ignore it when validating the pre-existing recording.
+        let extra = dir.join("extra.jsonl");
+        write(
+            &extra,
+            "{\"id\":\"external\",\"input\":\"wonder\",\"expected\":\"hello, wonder\"}\n",
+        );
+        let clean_opts = Options {
+            cases_file: Some(extra.clone()),
+            ..opts.clone()
+        };
+        let (passed, text) = cmd_challenge(&clean_opts, "greet").unwrap();
+        assert!(passed, "challenge should pass on correct port: {text}");
+        assert_eq!(load_cases(&cases_path).unwrap().len(), initial_count);
+
+        let conditional_wrong_port = r#"namespace greet
+
+pub fn port_greet(input: str) -> str {
+    if input == "wonder" { "wrong" } else if input.is_empty() { "hello, " } else { "hello, $input" }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = read_stdin()?
+    std.sys.Stdio.write_out(port_greet(input))?
+    0
+}
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    buf.to_str()?
+}
+"#;
+        write(
+            &dir.join("blood/greet/src/port.blood"),
+            conditional_wrong_port,
+        );
+        let keep_opts = Options {
+            cases_file: Some(extra),
+            keep: true,
+            shrink: true,
+            budget: Some(16),
+            json: true,
+            ..opts.clone()
+        };
+        let (passed, text) = cmd_challenge(&keep_opts, "greet").unwrap();
+        assert!(!passed, "wrong port must fail challenge");
+        let parsed = crate::json::parse(&text).unwrap();
+        assert_eq!(parsed.get_i64("checked"), Some(1));
+        assert_eq!(parsed.get_i64("matched"), Some(0));
+        assert_eq!(parsed.get_i64("failed"), Some(1));
+        assert_eq!(parsed.get_i64("kept"), Some(1));
+        assert_eq!(parsed.get_bool("provenance_updated"), Some(true));
+        let failures = parsed
+            .get("failures")
+            .and_then(Json::as_array)
+            .unwrap_or(&[]);
+        let failure = failures.first().expect("one failure");
+        assert_eq!(failure.get_str("input"), Some("wonder"));
+        assert_eq!(failure.get_str("original_input"), Some("wonder"));
+        assert!(failure.get_i64("shrink_trials").unwrap_or(0) >= 1);
+
+        let updated = load_cases(&cases_path).unwrap();
+        assert_eq!(updated.len(), initial_count + 1);
+        let appended = updated
+            .iter()
+            .find(|case| case.id == "external")
+            .expect("appended challenge case");
+        assert_eq!(appended.source.as_deref(), Some("challenge"));
+        let (paths, manifest) = load_unit(&dir, "greet").unwrap();
+        assert!(
+            check_integrity(&dir, &paths, &manifest, &updated).ok(),
+            "challenge --keep should preserve valid provenance"
+        );
+
+        let always_wrong_port = r#"namespace greet
+
+pub fn port_greet(input: str) -> str {
+    "wrong"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = read_stdin()?
+    std.sys.Stdio.write_out(port_greet(input))?
+    0
+}
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    buf.to_str()?
+}
+"#;
+        write(&dir.join("blood/greet/src/port.blood"), always_wrong_port);
+        let shrink_opts = Options {
+            input: Some("hello world".to_string()),
+            json: true,
+            ..opts
+        };
+        let (passed, text) = cmd_shrink(&shrink_opts, "greet").unwrap();
+        assert!(passed, "known mismatch should shrink: {text}");
+        let shrunk = crate::json::parse(&text).unwrap();
+        assert_eq!(shrunk.get_bool("mismatch"), Some(true));
+        assert_eq!(shrunk.get_bool("improved"), Some(true));
+        assert_eq!(shrunk.get_str("minimized_input"), Some(""));
+        assert_eq!(shrunk.get_str("port_output"), Some("wrong"));
+        assert!(shrunk.get_i64("trials").unwrap_or(0) >= 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn junit_render_escapes_and_marks_failures() {
+        let report = GateReport {
+            unit: "u<&>".to_string(),
+            checks: vec![
+                Check::pass("ok", "fine"),
+                Check::fail("bad", "expected <x> & got \"y\""),
+                Check::skip("maybe", "not applicable"),
+            ],
+            matched: 1,
+            total: 1,
+            compiler: None,
+            original_cmd: None,
+            differential_checked: 0,
+            differential_matched: 0,
+            differential_seed: None,
+            recording_status: "ok".to_string(),
+            receipt: None,
+        };
+        let xml = render_junit(&report);
+        assert!(xml.starts_with("<?xml version=\"1.0\""));
+        assert!(xml.contains("name=\"blood-anything:u&lt;&amp;&gt;\""));
+        assert!(xml.contains("tests=\"3\" failures=\"1\" errors=\"0\" skipped=\"1\""));
+        assert!(xml.contains("<failure message=\"gate check failed\">expected &lt;x&gt; &amp; got &quot;y&quot;</failure>"));
+        assert!(xml.contains("<skipped message=\"not applicable\" />"));
+    }
+
+    #[test]
+    fn report_junit_verifier_and_receipt_verifier_staleness() {
+        let verifier_text = crate::extras::cmd_verifier(&Options {
+            json: true,
+            ..Options::default()
+        });
+        let verifier = crate::json::parse(&verifier_text).unwrap();
+        let sha = verifier.get_str("verifier_sha256").unwrap_or("");
+        assert_eq!(sha.len(), 64);
+        assert!(sha.chars().all(|ch| ch.is_ascii_hexdigit()));
+        assert_eq!(verifier.get_str("tool_version"), Some(VERSION));
+        assert!(verifier.get("runtimes").is_some());
+        if find_compiler().is_some() {
+            let compiler = verifier.get("compiler").expect("compiler fingerprint");
+            let compiler_sha = compiler.get_str("sha256").unwrap_or("");
+            assert_eq!(compiler_sha.len(), 64);
+        }
+        if find_compiler().is_none() || find_in_path("node").is_none() {
+            eprintln!("skipping: blood compiler or node not installed");
+            return;
+        }
+        let dir = temp_dir("report-junit");
+        fs::create_dir_all(&dir).unwrap();
+        let opts = Options::for_cwd(dir.to_str().unwrap());
+        cmd_demo(&opts).unwrap();
+        let junit = dir.join("out/junit.xml");
+        let report_opts = Options {
+            junit: Some(junit.clone()),
+            json: true,
+            ..opts
+        };
+        let out = cmd_report(&report_opts, "greet").unwrap();
+        let parsed = crate::json::parse(&out).unwrap();
+        assert_eq!(parsed.get_str("verdict"), Some("PASS"));
+        assert_eq!(
+            parsed.get_str("junit"),
+            Some(junit.display().to_string().as_str())
+        );
+        let xml = fs::read_to_string(&junit).unwrap();
+        assert!(xml.contains("<testsuite name=\"blood-anything:greet\""));
+        assert!(xml.contains("<testcase classname=\"blood-anything.greet\""));
+        assert!(!xml.contains("<failure"));
+
+        let (paths, _manifest) = load_unit(&dir, "greet").unwrap();
+        let cases = load_cases(&paths.cases).unwrap();
+        let (status, receipt) = crate::provenance::gate_receipt_status(&paths, &cases, VERSION);
+        assert_eq!(status, "current");
+        let mut receipt_json = receipt.expect("gate receipt").to_json();
+        receipt_json.set("verifier_sha256", Json::string("0".repeat(64)));
+        let receipt_path = receipt_dir(&paths).join("last-gate.json");
+        write(
+            &receipt_path,
+            &format!("{}\n", receipt_json.to_pretty_string()),
+        );
+        let (stale, _) = crate::provenance::gate_receipt_status(&paths, &cases, VERSION);
+        assert_eq!(stale, "stale");
         let _ = fs::remove_dir_all(&dir);
     }
 }

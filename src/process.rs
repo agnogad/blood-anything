@@ -1,8 +1,10 @@
 //! Subprocess helpers shared by the Blood compiler wrapper, replay, and oracle runs.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct Captured {
@@ -10,6 +12,8 @@ pub struct Captured {
     pub success: bool,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    /// True when the process was killed because it exceeded its timeout.
+    pub timed_out: bool,
 }
 
 impl Captured {
@@ -51,12 +55,7 @@ impl Captured {
     }
 }
 
-pub fn run_program(
-    program: &Path,
-    args: &[String],
-    cwd: &Path,
-    stdin_data: &[u8],
-) -> Result<Captured, String> {
+fn spawn_capture(program: &Path, args: &[String], cwd: &Path) -> Result<Child, String> {
     let mut command = Command::new(program);
     command
         .args(args)
@@ -64,13 +63,20 @@ pub fn run_program(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command
+    command
         .spawn()
-        .map_err(|err| format!("failed to start {}: {err}", program.display()))?;
+        .map_err(|err| format!("failed to start {}: {err}", program.display()))
+}
 
+fn collect_child(
+    mut child: Child,
+    program: &Path,
+    stdin_data: &[u8],
+    timeout: Option<Duration>,
+) -> Result<Captured, String> {
     let mut child_stdin = child.stdin.take();
     let payload = stdin_data.to_vec();
-    let writer = std::thread::spawn(move || {
+    let writer = thread::spawn(move || {
         if let Some(mut pipe) = child_stdin.take() {
             // A program may exit before reading all of stdin; a broken pipe is
             // not an error here, the exit status and output decide the result.
@@ -78,18 +84,84 @@ pub fn run_program(
             let _ = pipe.flush();
         }
     });
+    let mut child_stdout = child.stdout.take();
+    let stdout_reader = thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(pipe) = child_stdout.as_mut() {
+            let _ = pipe.read_to_end(&mut buffer);
+        }
+        buffer
+    });
+    let mut child_stderr = child.stderr.take();
+    let stderr_reader = thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(pipe) = child_stderr.as_mut() {
+            let _ = pipe.read_to_end(&mut buffer);
+        }
+        buffer
+    });
 
-    let output = child
-        .wait_with_output()
-        .map_err(|err| format!("failed to wait for {}: {err}", program.display()))?;
+    let (status, timed_out) = match timeout {
+        None => {
+            let status = child
+                .wait()
+                .map_err(|err| format!("failed to wait for {}: {err}", program.display()))?;
+            (Some(status), false)
+        }
+        Some(limit) => {
+            let start = Instant::now();
+            loop {
+                match child
+                    .try_wait()
+                    .map_err(|err| format!("failed to wait for {}: {err}", program.display()))?
+                {
+                    Some(status) => break (Some(status), false),
+                    None => {
+                        if start.elapsed() >= limit {
+                            let _ = child.kill();
+                            let status = child.wait().ok();
+                            break (status, true);
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+    };
     let _ = writer.join();
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
 
     Ok(Captured {
-        code: output.status.code(),
-        success: output.status.success(),
-        stdout: output.stdout,
-        stderr: output.stderr,
+        code: status.and_then(|status| status.code()),
+        success: !timed_out && status.is_some_and(|status| status.success()),
+        stdout,
+        stderr,
+        timed_out,
     })
+}
+
+pub fn run_program(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    stdin_data: &[u8],
+) -> Result<Captured, String> {
+    let child = spawn_capture(program, args, cwd)?;
+    collect_child(child, program, stdin_data, None)
+}
+
+/// Run a program with a wall-clock limit; a process that exceeds the limit is
+/// killed and returned with `timed_out = true`.
+pub fn run_program_with_timeout(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    stdin_data: &[u8],
+    timeout: Duration,
+) -> Result<Captured, String> {
+    let child = spawn_capture(program, args, cwd)?;
+    collect_child(child, program, stdin_data, Some(timeout))
 }
 
 /// Run a user-supplied oracle command through the platform shell, appending
@@ -160,6 +232,26 @@ mod tests {
         assert_eq!(out.stderr_str(), "err");
         assert_eq!(out.exit_code(), 3);
         assert!(!out.success);
+    }
+
+    #[test]
+    fn terminates_program_that_exceeds_timeout() {
+        #[cfg(not(windows))]
+        {
+            let cwd = PathBuf::from(".");
+            let started = Instant::now();
+            let out = run_program_with_timeout(
+                Path::new("sh"),
+                &["-c".to_string(), "while true; do :; done".to_string()],
+                &cwd,
+                b"",
+                Duration::from_millis(100),
+            )
+            .unwrap();
+            assert!(out.timed_out);
+            assert!(!out.success);
+            assert!(started.elapsed() < Duration::from_secs(5));
+        }
     }
 
     #[test]

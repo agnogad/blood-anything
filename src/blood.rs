@@ -489,11 +489,15 @@ pub fn build_unit(paths: &UnitPaths, manifest: &UnitManifest) -> Result<BuildRes
         fs::create_dir_all(parent)
             .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
     }
+    // `blood build` runs with its working directory inside the unit, so a
+    // relative `-o` path (e.g. when `--cwd` is relative) must be anchored to
+    // the caller's working directory first.
+    let output = std::path::absolute(&paths.binary).unwrap_or_else(|_| paths.binary.clone());
     let args = vec![
         "build".to_string(),
         manifest.entry.clone(),
         "-o".to_string(),
-        paths.binary.to_string_lossy().into_owned(),
+        output.to_string_lossy().into_owned(),
     ];
     let captured = run_program(&compiler.path, &args, &paths.dir, &[])?;
     if !captured.success {
@@ -503,10 +507,10 @@ pub fn build_unit(paths: &UnitPaths, manifest: &UnitManifest) -> Result<BuildRes
             captured.diagnostic()
         ));
     }
-    if !paths.binary.is_file() {
+    if !output.is_file() {
         return Err(format!(
             "blood build reported success but did not produce {}",
-            paths.binary.display()
+            output.display()
         ));
     }
     let source_sha256 = sha256_hex(source.as_bytes());
@@ -573,10 +577,15 @@ pub fn binary_is_current(paths: &UnitPaths, _manifest: &UnitManifest) -> bool {
 }
 
 pub fn ensure_built(paths: &UnitPaths, manifest: &UnitManifest) -> Result<PathBuf, String> {
+    // Replay commands run with their working directory set to `--cwd`, which
+    // may itself be relative. Return an absolute executable path so a relative
+    // `--cwd` never resolves the binary twice.
+    let absolute = std::path::absolute(&paths.binary).unwrap_or_else(|_| paths.binary.clone());
     if binary_is_current(paths, manifest) {
-        return Ok(paths.binary.clone());
+        return Ok(absolute);
     }
-    build_unit(paths, manifest).map(|result| result.binary)
+    build_unit(paths, manifest)?;
+    Ok(absolute)
 }
 
 pub fn detect_tests(paths: &UnitPaths) -> bool {

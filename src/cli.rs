@@ -20,6 +20,10 @@ Commands:
   cases        Inspect recorded cases (--stats, --minimize [--write])
   build        3b. Compile the Blood unit with `blood build`
   diff         3c. Replay recorded cases against the compiled Blood port
+  canary       Calibrate replay: real answers accepted, altered expectations rejected
+  mutate       Mutation-test the port: compile operator mutants and replay cases
+  challenge    Compare extra --cases against the original and port (no rebasing)
+  shrink       Minimize a failing --input to a smaller counterexample
   drift        Re-run the original command on recorded cases to detect oracle drift
   bench        3d. Benchmark the port (and the original with --cmd or recorded oracle)
   fuzz         3e. Differential fuzz the port against the original command (--keep saves failures)
@@ -30,10 +34,11 @@ Commands:
   selftest     Plant broken ports in a scratch dir and prove checks catch them
   log          Show the append-only audit trail in blood/audit.jsonl
   package      6. Build a distributable folder with checksum metadata (never publishes)
-  report       Write a unit's REPORT.md with the gate results
+  report       Write a unit's REPORT.md with the gate results (--junit <file>)
   map          Show every scaffolded unit under blood/ with its status
   doctor       Check Blood compiler, Clang and local runtime status
-  rules        Show Blood port rules (algebraic effects, zero unsafe, linear types)
+  verifier     Show tool, executable, compiler, and runtime fingerprints
+  rules        Show Blood port rules (zero unsafe, explicit effects, pure leaves first)
   setup        Print or write the MCP / coding-agent setup config
   clean        Remove build caches and target artifacts under blood/
   demo         Run the full end-to-end loop in ./blood-demo (or --cwd <dir>)
@@ -45,7 +50,7 @@ Options:
   --cwd <dir>         Target workspace directory (default: .)
   --force             Overwrite existing scaffolded files
   --cmd <command>     Original program command (reads stdin, writes stdout)
-  --cases <file>      JSONL case file for record
+  --cases <file>      JSONL case file for record or challenge
   --effects <list>    Comma-separated suggested effects for bridge
   --iterations <n>    Iterations for bench (default 20), fuzz (default 50), or worth-it (default 5)
   --seed <n>          Deterministic seed for fuzz and gate differential inputs
@@ -54,7 +59,13 @@ Options:
   --minimize          Deduplicate (input, args) cases for cases (combine with --write)
   --all               Show every failing case in diff instead of a summary
   --no-edge-cases     Do not add the built-in deterministic edge-case suite in record
-  --keep              Append failing fuzz inputs to cases.jsonl as regression cases
+  --keep              Append failing fuzz/challenge inputs to cases.jsonl as regression cases
+  --shrink            Minimize failing inputs in fuzz or challenge
+  --input <text>      Failing input to minimize with shrink
+  --budget <n>        Shrink trial budget (shrink default 64, fuzz/challenge 32 per input)
+  --limit <n>         Operator mutations to try for mutate (default 8)
+  --strict            Make mutate exit non-zero on survivors/inconclusive/no detections
+  --junit <file>      Write JUnit XML test results from report
   --check             Exit non-zero if obligations remain open
   --write             Write deduplicated cases (cases --minimize) or .mcp.json (setup)
   -h, --help          Print help
@@ -81,6 +92,12 @@ pub struct Options {
     pub all: bool,
     pub no_edge_cases: bool,
     pub keep: bool,
+    pub junit: Option<PathBuf>,
+    pub limit: Option<usize>,
+    pub strict: bool,
+    pub shrink: bool,
+    pub input: Option<String>,
+    pub budget: Option<usize>,
 }
 
 impl Default for Options {
@@ -102,6 +119,12 @@ impl Default for Options {
             all: false,
             no_edge_cases: false,
             keep: false,
+            junit: None,
+            limit: None,
+            strict: false,
+            shrink: false,
+            input: None,
+            budget: None,
         }
     }
 }
@@ -186,6 +209,40 @@ pub fn parse_args(args: Vec<String>) -> Result<ParsedArgs, String> {
                 "keep" => {
                     reject_value(name)?;
                     options.keep = true;
+                }
+                "strict" => {
+                    reject_value(name)?;
+                    options.strict = true;
+                }
+                "shrink" => {
+                    reject_value(name)?;
+                    options.shrink = true;
+                }
+                "junit" => {
+                    options.junit = Some(PathBuf::from(take_value(name)?));
+                }
+                "input" => {
+                    options.input = Some(take_value(name)?);
+                }
+                "limit" => {
+                    let raw = take_value(name)?;
+                    let parsed = raw
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid value for --limit: '{raw}'"))?;
+                    if parsed == 0 {
+                        return Err("--limit must be greater than zero".to_string());
+                    }
+                    options.limit = Some(parsed);
+                }
+                "budget" => {
+                    let raw = take_value(name)?;
+                    let parsed = raw
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid value for --budget: '{raw}'"))?;
+                    if parsed == 0 {
+                        return Err("--budget must be greater than zero".to_string());
+                    }
+                    options.budget = Some(parsed);
                 }
                 "target" => {
                     let raw = take_value(name)?;
@@ -314,14 +371,23 @@ fn validate_options(parsed: &ParsedArgs) -> Result<(), String> {
         }
     };
     if opts.cases_file.is_some() {
-        allowed("cases", &["record"])?;
+        allowed("cases", &["record", "challenge"])?;
     }
     if opts.cmd.is_some() {
         allowed(
             "cmd",
             &[
-                "bridge", "record", "shadow", "fuzz", "bench", "gate", "drift", "worth-it",
+                "bridge",
+                "record",
+                "shadow",
+                "fuzz",
+                "bench",
+                "gate",
+                "drift",
+                "worth-it",
                 "profile",
+                "challenge",
+                "shrink",
             ],
         )?;
     }
@@ -347,7 +413,28 @@ fn validate_options(parsed: &ParsedArgs) -> Result<(), String> {
         allowed("no-edge-cases", &["record"])?;
     }
     if opts.keep {
-        allowed("keep", &["fuzz"])?;
+        allowed("keep", &["fuzz", "challenge"])?;
+    }
+    if opts.shrink {
+        allowed("shrink", &["fuzz", "challenge"])?;
+    }
+    if opts.junit.is_some() {
+        allowed("junit", &["report"])?;
+    }
+    if opts.limit.is_some() {
+        allowed("limit", &["mutate"])?;
+    }
+    if opts.strict {
+        allowed("strict", &["mutate"])?;
+    }
+    if opts.budget.is_some() {
+        allowed("budget", &["shrink", "fuzz", "challenge"])?;
+    }
+    if opts.input.is_some() {
+        allowed("input", &["shrink"])?;
+    }
+    if cmd == "shrink" && opts.input.is_none() {
+        return Err("`shrink` requires --input <text>".to_string());
     }
     if opts.stats || opts.minimize {
         allowed("stats/minimize", &["cases"])?;
@@ -441,6 +528,62 @@ mod tests {
                 "g".to_string(),
                 "--iterations".to_string(),
                 "0".to_string(),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_new_verifier_strength_flags() {
+        let parsed = parse_args(vec![
+            "blood-anything".to_string(),
+            "mutate".to_string(),
+            "greet".to_string(),
+            "--limit".to_string(),
+            "4".to_string(),
+            "--strict".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.options.limit, Some(4));
+        assert!(parsed.options.strict);
+
+        let parsed = parse_args(vec![
+            "blood-anything".to_string(),
+            "report".to_string(),
+            "greet".to_string(),
+            "--junit=out.xml".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.options.junit, Some(PathBuf::from("out.xml")));
+
+        let parsed = parse_args(vec![
+            "blood-anything".to_string(),
+            "shrink".to_string(),
+            "greet".to_string(),
+            "--input".to_string(),
+            "bad input".to_string(),
+            "--budget".to_string(),
+            "12".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.options.input.as_deref(), Some("bad input"));
+        assert_eq!(parsed.options.budget, Some(12));
+
+        assert!(
+            parse_args(vec![
+                "blood-anything".to_string(),
+                "shrink".to_string(),
+                "greet".to_string(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args(vec![
+                "blood-anything".to_string(),
+                "fuzz".to_string(),
+                "greet".to_string(),
+                "--limit".to_string(),
+                "2".to_string(),
             ])
             .is_err()
         );

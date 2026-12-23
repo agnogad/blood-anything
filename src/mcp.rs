@@ -2,12 +2,12 @@ use crate::analyze::{analyze_repo, format_analysis_json};
 use crate::cli::{Options, VERSION};
 use crate::extras::{
     cmd_cases, cmd_confidence, cmd_drift, cmd_log, cmd_obligations, cmd_profile, cmd_selftest,
-    cmd_worth_it,
+    cmd_verifier, cmd_worth_it,
 };
 use crate::json::{self, Json};
 use crate::workflow::{
-    cmd_bench, cmd_bridge, cmd_build, cmd_diff, cmd_doctor, cmd_fuzz, cmd_gate, cmd_map,
-    cmd_record, cmd_report, cmd_shadow,
+    cmd_bench, cmd_bridge, cmd_build, cmd_canary, cmd_challenge, cmd_diff, cmd_doctor, cmd_fuzz,
+    cmd_gate, cmd_map, cmd_mutate, cmd_record, cmd_report, cmd_shadow, cmd_shrink,
 };
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -199,7 +199,10 @@ fn tools_list() -> Json {
             ),
             (
                 "inputSchema",
-                string_prop(vec![("unit", "string"), ("cwd", "string")], vec!["unit"]),
+                schema(
+                    vec![("unit", "string"), ("cwd", "string"), ("junit", "string")],
+                    vec!["unit"],
+                ),
             ),
         ]),
         Json::object(vec![
@@ -247,6 +250,8 @@ fn tools_list() -> Json {
                         ("iterations", "integer"),
                         ("seed", "integer"),
                         ("keep", "boolean"),
+                        ("shrink", "boolean"),
+                        ("budget", "integer"),
                     ],
                     vec!["unit"],
                 ),
@@ -379,6 +384,96 @@ fn tools_list() -> Json {
             ),
         ]),
         Json::object(vec![
+            ("name", Json::string("blood_canary")),
+            (
+                "description",
+                Json::string(
+                    "Calibrate replay: real recorded answers must be accepted and altered expectations rejected.",
+                ),
+            ),
+            (
+                "inputSchema",
+                schema(vec![("unit", "string"), ("cwd", "string")], vec!["unit"]),
+            ),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_mutate")),
+            (
+                "description",
+                Json::string(
+                    "Mutation-test the port: compile operator mutants with the real Blood compiler and replay recorded cases.",
+                ),
+            ),
+            (
+                "inputSchema",
+                schema(
+                    vec![
+                        ("unit", "string"),
+                        ("cwd", "string"),
+                        ("limit", "integer"),
+                        ("strict", "boolean"),
+                    ],
+                    vec!["unit"],
+                ),
+            ),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_challenge")),
+            (
+                "description",
+                Json::string(
+                    "Run an extra cases file against the original and port without rebasing the recording; --keep appends mismatches as regressions.",
+                ),
+            ),
+            (
+                "inputSchema",
+                schema(
+                    vec![
+                        ("unit", "string"),
+                        ("cwd", "string"),
+                        ("cases", "string"),
+                        ("cmd", "string"),
+                        ("keep", "boolean"),
+                        ("shrink", "boolean"),
+                        ("budget", "integer"),
+                    ],
+                    vec!["unit", "cases"],
+                ),
+            ),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_shrink")),
+            (
+                "description",
+                Json::string(
+                    "Minimize a failing stdin input into a smaller counterexample using bounded delta debugging.",
+                ),
+            ),
+            (
+                "inputSchema",
+                schema(
+                    vec![
+                        ("unit", "string"),
+                        ("cwd", "string"),
+                        ("cmd", "string"),
+                        ("input", "string"),
+                        ("budget", "integer"),
+                    ],
+                    vec!["unit", "input"],
+                ),
+            ),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_verifier")),
+            (
+                "description",
+                Json::string(
+                    "Show tool, executable, Blood compiler, and local runtime fingerprints used in gate receipts.",
+                ),
+            ),
+            ("inputSchema", schema(vec![("cwd", "string")], Vec::new())),
+        ]),
+        Json::object(vec![
             ("name", Json::string("blood_selftest")),
             (
                 "description",
@@ -451,6 +546,10 @@ fn run_tool(name: &str, args: &ToolArgs<'_>) -> Result<Json, Json> {
                 ..Options::default()
             };
             Ok(text_result(&cmd_doctor(&opts), false))
+        }
+        "blood_verifier" => {
+            let opts = args.options();
+            Ok(text_result(&cmd_verifier(&opts), false))
         }
         "blood_analyze" => {
             let path = args.str("path").unwrap_or(".");
@@ -531,7 +630,8 @@ fn run_tool(name: &str, args: &ToolArgs<'_>) -> Result<Json, Json> {
         }
         "blood_report" => {
             let unit = require_unit(args)?;
-            let opts = args.options();
+            let mut opts = args.options();
+            opts.junit = args.str("junit").map(std::path::PathBuf::from);
             match cmd_report(&opts, unit) {
                 Ok(out) => Ok(text_result(&out, false)),
                 Err(err) => Ok(text_result(
@@ -569,6 +669,8 @@ fn run_tool(name: &str, args: &ToolArgs<'_>) -> Result<Json, Json> {
             opts.iterations = args.usize("iterations");
             opts.seed = args.u64("seed");
             opts.keep = args.bool("keep").unwrap_or(false);
+            opts.shrink = args.bool("shrink").unwrap_or(false);
+            opts.budget = args.usize("budget");
             match cmd_fuzz(&opts, unit) {
                 Ok((passed, out)) => Ok(text_result(&out, !passed)),
                 Err(err) => Ok(text_result(
@@ -667,6 +769,63 @@ fn run_tool(name: &str, args: &ToolArgs<'_>) -> Result<Json, Json> {
             let path = args.str("path").unwrap_or(".");
             match cmd_profile(&opts, path) {
                 Ok(out) => Ok(text_result(&out, false)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_canary" => {
+            let unit = require_unit(args)?;
+            let opts = args.options();
+            match cmd_canary(&opts, unit) {
+                Ok((passed, out)) => Ok(text_result(&out, !passed)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_mutate" => {
+            let unit = require_unit(args)?;
+            let mut opts = args.options();
+            opts.limit = args.usize("limit");
+            opts.strict = args.bool("strict").unwrap_or(false);
+            match cmd_mutate(&opts, unit) {
+                Ok((passed, out)) => Ok(text_result(&out, !passed)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_challenge" => {
+            let unit = require_unit(args)?;
+            let mut opts = args.options();
+            opts.cases_file = args.str("cases").map(std::path::PathBuf::from);
+            opts.cmd = args.str("cmd").map(str::to_string);
+            opts.keep = args.bool("keep").unwrap_or(false);
+            opts.shrink = args.bool("shrink").unwrap_or(false);
+            opts.budget = args.usize("budget");
+            match cmd_challenge(&opts, unit) {
+                Ok((passed, out)) => Ok(text_result(&out, !passed)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_shrink" => {
+            let unit = require_unit(args)?;
+            let Some(input) = args.str("input") else {
+                return Ok(text_result("missing required argument \"input\"", true));
+            };
+            let mut opts = args.options();
+            opts.cmd = args.str("cmd").map(str::to_string);
+            opts.input = Some(input.to_string());
+            opts.budget = args.usize("budget");
+            match cmd_shrink(&opts, unit) {
+                Ok((passed, out)) => Ok(text_result(&out, !passed)),
                 Err(err) => Ok(text_result(
                     &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
                     true,
@@ -831,11 +990,21 @@ mod tests {
                 .iter()
                 .any(|tool| tool.get_str("name") == Some("blood_profile"))
         );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.get_str("name") == Some("blood_selftest"))
-        );
+        for expected in [
+            "blood_selftest",
+            "blood_canary",
+            "blood_mutate",
+            "blood_challenge",
+            "blood_shrink",
+            "blood_verifier",
+        ] {
+            assert!(
+                tools
+                    .iter()
+                    .any(|tool| tool.get_str("name") == Some(expected)),
+                "missing MCP tool {expected}"
+            );
+        }
     }
 
     #[test]

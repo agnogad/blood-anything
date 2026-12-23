@@ -8,24 +8,27 @@ mod extras;
 mod fs_util;
 mod json;
 mod mcp;
+mod mutate;
 mod process;
 mod profile;
 mod provenance;
 mod sha256;
+mod shrink;
 mod workflow;
 
 use analyze::{analyze_repo, format_analysis_human, format_analysis_json};
 use cli::{HELP_TEXT, VERSION, parse_args};
 use extras::{
     cmd_cases, cmd_confidence, cmd_drift, cmd_log, cmd_obligations, cmd_profile, cmd_selftest,
-    cmd_worth_it,
+    cmd_verifier, cmd_worth_it,
 };
 use std::env;
 use std::path::Path;
 use std::process::ExitCode;
 use workflow::{
-    RULES_TEXT, cmd_bench, cmd_bridge, cmd_build, cmd_clean, cmd_demo, cmd_diff, cmd_doctor,
-    cmd_fuzz, cmd_gate, cmd_map, cmd_package, cmd_record, cmd_report, cmd_setup, cmd_shadow,
+    RULES_TEXT, cmd_bench, cmd_bridge, cmd_build, cmd_canary, cmd_challenge, cmd_clean, cmd_demo,
+    cmd_diff, cmd_doctor, cmd_fuzz, cmd_gate, cmd_map, cmd_mutate, cmd_package, cmd_record,
+    cmd_report, cmd_setup, cmd_shadow, cmd_shrink,
 };
 
 fn require_unit<'a>(positionals: &'a [String], cmd: &str) -> Result<&'a str, String> {
@@ -49,6 +52,10 @@ fn run() -> Result<bool, String> {
         }
         "doctor" => {
             println!("{}", cmd_doctor(opts));
+            Ok(true)
+        }
+        "verifier" => {
+            println!("{}", cmd_verifier(opts));
             Ok(true)
         }
         "analyze" => {
@@ -119,6 +126,34 @@ fn run() -> Result<bool, String> {
         "diff" => {
             let unit = require_unit(&args.positionals, "diff")?;
             let (passed, text) = cmd_diff(opts, unit)?;
+            println!("{text}");
+            Ok(passed)
+        }
+        "canary" => {
+            let unit = require_unit(&args.positionals, "canary")?;
+            let (passed, text) = cmd_canary(opts, unit)?;
+            println!("{text}");
+            Ok(passed)
+        }
+        "mutate" => {
+            let unit = require_unit(&args.positionals, "mutate")?;
+            let (passed, text) = cmd_mutate(opts, unit)?;
+            println!("{text}");
+            Ok(passed)
+        }
+        "challenge" => {
+            let unit = require_unit(&args.positionals, "challenge")?;
+            let mut local = opts.clone();
+            if local.cases_file.is_none() {
+                local.cases_file = args.positionals.get(1).map(std::path::PathBuf::from);
+            }
+            let (passed, text) = cmd_challenge(&local, unit)?;
+            println!("{text}");
+            Ok(passed)
+        }
+        "shrink" => {
+            let unit = require_unit(&args.positionals, "shrink")?;
+            let (passed, text) = cmd_shrink(opts, unit)?;
             println!("{text}");
             Ok(passed)
         }

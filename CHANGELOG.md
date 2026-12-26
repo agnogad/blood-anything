@@ -35,6 +35,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`language`, `original_file`, `function`, `protocol`, `arity`) when set.
 - MCP: added `blood_languages` and extended `blood_bridge`/`blood_record` with
   language/file/function/protocol/arity arguments.
+- Stability-checked `record`: the original oracle is run per case `--runs <n>`
+  times (default 2, max 32) and unstable stdout/responses or exit codes are
+  rejected before writing cases; `--runs 1` opts out explicitly. JSON output
+  reports `oracle_runs` and `stability_checked`; MCP `blood_record` accepts
+  `runs`.
+- `bench` now requires recorded-case parity before timing, alternates port and
+  original execution order to reduce bias, and reports per-run median and p95
+  in human and JSON output (`parity_checked`, `interleaved`,
+  `port_median_ms`/`port_p95_ms`, `original_median_ms`/`original_p95_ms`).
+- Bundled coding-agent skill under `skills/blood-anything/` (`SKILL.md` plus
+  `references/verification.md`, `json-function.md`, and `languages.md`),
+  included in the npm package.
 
 ### Changed
 

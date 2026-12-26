@@ -233,7 +233,17 @@ pub fn cmd_bridge(opts: &Options, raw_unit: &str) -> Result<String, String> {
     }
 }
 
+fn oracle_runs(opts: &Options) -> Result<usize, String> {
+    match opts.runs {
+        None => Ok(2),
+        Some(0) => Err("--runs must be at least 1".to_string()),
+        Some(runs) if runs > 32 => Err("--runs must be 32 or less".to_string()),
+        Some(runs) => Ok(runs),
+    }
+}
+
 pub fn cmd_record(opts: &Options, raw_unit: &str) -> Result<String, String> {
+    let runs = oracle_runs(opts)?;
     let (paths, mut manifest) = load_unit(&opts.cwd, raw_unit)?;
     configure_manifest_from_options(&mut manifest, opts)?;
     let function_mode = manifest.is_function_mode();
@@ -314,27 +324,60 @@ pub fn cmd_record(opts: &Options, raw_unit: &str) -> Result<String, String> {
                     case.input = canonical;
                 }
             }
-            let captured = run_shell(command, &case.args, &opts.cwd, case.input.as_bytes())
-                .map_err(|err| {
-                    format!(
-                        "failed to run original command for case '{}': {err}",
-                        case.id
-                    )
-                })?;
-            if function_mode {
-                let canonical = protocol::canonical_response(&captured.stdout_str()).map_err(|err| {
-                    format!(
-                        "original oracle for case '{}' did not return a valid json-function response: {err}; stdout: \"{}\", stderr: \"{}\"",
+            let mut baseline: Option<(String, i32)> = None;
+            for run in 0..runs {
+                let captured = run_shell(command, &case.args, &opts.cwd, case.input.as_bytes())
+                    .map_err(|err| {
+                        format!(
+                            "failed to run original command for case '{}': {err}",
+                            case.id
+                        )
+                    })?;
+                if captured.timed_out {
+                    return Err(format!(
+                        "original oracle timed out for case '{}' on run {}",
                         case.id,
-                        preview(&captured.stdout_str(), 160),
-                        preview(&captured.stderr_str(), 160)
-                    )
-                })?;
-                case.expected = Some(canonical);
-                case.exit_code = Some(captured.exit_code());
-            } else {
-                case.expected = Some(captured.stdout_str());
-                case.exit_code = Some(captured.exit_code());
+                        run + 1
+                    ));
+                }
+                let output = if function_mode {
+                    protocol::canonical_response(&captured.stdout_str()).map_err(|err| {
+                        format!(
+                            "original oracle for case '{}' did not return a valid json-function response: {err}; stdout: \"{}\", stderr: \"{}\"",
+                            case.id,
+                            preview(&captured.stdout_str(), 160),
+                            preview(&captured.stderr_str(), 160)
+                        )
+                    })?
+                } else {
+                    captured.stdout_str()
+                };
+                let exit = captured.exit_code();
+                if let Some((first_output, first_exit)) = &baseline {
+                    let same = *first_exit == exit
+                        && if function_mode {
+                            protocol::responses_match(first_output, &output)
+                        } else {
+                            *first_output == output
+                        };
+                    if !same {
+                        return Err(format!(
+                            "unstable oracle for case '{}': run 1 returned exit {} with stdout \"{}\", run {} returned exit {} with stdout \"{}\" (use --runs 1 to record a nondeterministic oracle intentionally)",
+                            case.id,
+                            first_exit,
+                            preview(first_output, 120),
+                            run + 1,
+                            exit,
+                            preview(&output, 120)
+                        ));
+                    }
+                } else {
+                    baseline = Some((output, exit));
+                }
+            }
+            if let Some((output, exit)) = baseline {
+                case.expected = Some(output);
+                case.exit_code = Some(exit);
             }
         }
         manifest.with_original_cmd(Some(command.clone()));
@@ -393,6 +436,11 @@ pub fn cmd_record(opts: &Options, raw_unit: &str) -> Result<String, String> {
             ),
             ("path", Json::string(paths.cases.display().to_string())),
             ("verified_with_oracle", Json::Bool(used_oracle)),
+            (
+                "oracle_runs",
+                Json::Int(i64::try_from(if used_oracle { runs } else { 0 }).unwrap_or(i64::MAX)),
+            ),
+            ("stability_checked", Json::Bool(used_oracle && runs > 1)),
             ("cases_sha256", Json::string(&meta.cases_sha256)),
             ("source_sha256", Json::string(&meta.source_sha256)),
             (
@@ -413,10 +461,15 @@ pub fn cmd_record(opts: &Options, raw_unit: &str) -> Result<String, String> {
         }
         Ok(Json::object(entries).to_compact_string())
     } else {
-        let note = if used_oracle {
-            " (expected outputs captured from the original oracle)"
+        let note = if used_oracle && runs > 1 {
+            format!(
+                " (expected outputs captured from the original oracle, stable across {runs} runs)"
+            )
+        } else if used_oracle {
+            " (expected outputs captured from the original oracle; stability check skipped)"
+                .to_string()
         } else {
-            " (expected outputs taken from the cases file)"
+            " (expected outputs taken from the cases file)".to_string()
         };
         let edge_note = if edge_added > 0 {
             format!(", {edge_added} generated edge cases added")
@@ -2917,35 +2970,84 @@ pub fn cmd_bench(opts: &Options, raw_unit: &str) -> Result<String, String> {
         ));
     }
     let binary = ensure_built(&paths, &manifest)?;
+    let function_mode = manifest.is_function_mode();
+    let parity = replay_cases(&binary, &opts.cwd, &cases, function_mode)?;
+    if !parity.passed() {
+        let mut detail = format!(
+            "bench requires a passing port before timing: {}/{} recorded cases match",
+            parity.matched, parity.total
+        );
+        if let Some(first) = parity.outcomes.iter().find(|outcome| {
+            !outputs_match(
+                function_mode,
+                &outcome.expected,
+                outcome.expected_exit,
+                &outcome.got,
+                outcome.got_exit,
+            )
+        }) {
+            detail.push_str(&format!("; first mismatch is case '{}'", first.id));
+            if let Some(signature) = &first.signature {
+                detail.push_str(&format!(" ({})", signature.category));
+                if let Some(diff) = &signature.first_diff {
+                    detail.push_str(&format!(": {}", diff.context));
+                }
+            }
+        }
+        return Err(format!(
+            "{detail}; run `blood-anything diff {}`",
+            manifest.unit
+        ));
+    }
     let iterations = opts.iterations.unwrap_or(20).min(1000);
     let total_runs = cases.len().saturating_mul(iterations);
+    let command = opts
+        .cmd
+        .clone()
+        .or_else(|| manifest.original_cmd.clone())
+        .filter(|cmd| !cmd.trim().is_empty());
 
-    let port_duration = time_runs(&binary, &opts.cwd, &cases, iterations, false)?;
-    let command = opts.cmd.clone().or_else(|| manifest.original_cmd.clone());
-    let original_duration = match &command {
-        Some(command) => Some(time_runs(
-            Path::new(command),
-            &opts.cwd,
-            &cases,
-            iterations,
-            true,
-        )?),
-        None => None,
-    };
+    let mut port_samples = Vec::with_capacity(total_runs);
+    let mut original_samples = Vec::new();
+    if command.is_some() {
+        original_samples.reserve(total_runs);
+    }
+    for iteration in 0..iterations {
+        for case in &cases {
+            // Alternate which side runs first so drift and cache warming do
+            // not systematically favor one implementation.
+            if iteration % 2 == 0 {
+                port_samples.push(time_case(&binary, &opts.cwd, case, false)?);
+                if let Some(cmd) = command.as_deref() {
+                    original_samples.push(time_case(Path::new(cmd), &opts.cwd, case, true)?);
+                }
+            } else {
+                if let Some(cmd) = command.as_deref() {
+                    original_samples.push(time_case(Path::new(cmd), &opts.cwd, case, true)?);
+                }
+                port_samples.push(time_case(&binary, &opts.cwd, case, false)?);
+            }
+        }
+    }
 
-    let port_total_ms = port_duration.as_secs_f64() * 1000.0;
+    let port_total_ms: f64 = port_samples.iter().sum();
     let port_mean_ms = port_total_ms / f64_from_usize(total_runs);
-    let cases_per_sec = if port_duration.as_secs_f64() > 0.0 {
-        f64_from_usize(total_runs) / port_duration.as_secs_f64()
+    let (port_median_ms, port_p95_ms) = sample_median_p95(&port_samples);
+    let cases_per_sec = if port_total_ms > 0.0 {
+        f64_from_usize(total_runs) / (port_total_ms / 1000.0)
     } else {
         0.0
     };
-    let original_total_ms = original_duration.map(|d| d.as_secs_f64() * 1000.0);
-    let original_mean_ms = original_total_ms.map(|total| total / f64_from_usize(total_runs));
-    let speedup = match (original_duration, port_duration) {
-        (Some(original), port) if port.as_secs_f64() > 0.0 => {
-            Some(original.as_secs_f64() / port.as_secs_f64())
-        }
+    let original_stats = if original_samples.is_empty() {
+        None
+    } else {
+        let total: f64 = original_samples.iter().sum();
+        let mean = total / f64_from_usize(total_runs);
+        let (median, p95) = sample_median_p95(&original_samples);
+        Some((total, mean, median, p95))
+    };
+    let speedup = match (original_stats, port_total_ms) {
+        (Some((original_total, _, _, _)), port) if port > 0.0 => Some(original_total / port),
         _ => None,
     };
 
@@ -2965,15 +3067,19 @@ pub fn cmd_bench(opts: &Options, raw_unit: &str) -> Result<String, String> {
                 "total_runs",
                 Json::Int(i64::try_from(total_runs).unwrap_or(i64::MAX)),
             ),
+            ("parity_checked", Json::Bool(true)),
+            ("interleaved", Json::Bool(command.is_some())),
             ("port_total_ms", Json::Float(port_total_ms)),
             ("port_mean_ms", Json::Float(port_mean_ms)),
+            ("port_median_ms", Json::Float(port_median_ms)),
+            ("port_p95_ms", Json::Float(port_p95_ms)),
             ("port_cases_per_sec", Json::Float(cases_per_sec)),
         ];
-        if let Some(total) = original_total_ms {
+        if let Some((total, mean, median, p95)) = original_stats {
             entries.push(("original_total_ms", Json::Float(total)));
-        }
-        if let Some(mean) = original_mean_ms {
             entries.push(("original_mean_ms", Json::Float(mean)));
+            entries.push(("original_median_ms", Json::Float(median)));
+            entries.push(("original_p95_ms", Json::Float(p95)));
         }
         if let Some(speedup) = speedup {
             entries.push(("speedup", Json::Float(speedup)));
@@ -2985,16 +3091,18 @@ pub fn cmd_bench(opts: &Options, raw_unit: &str) -> Result<String, String> {
     }
 
     let mut out = format!(
-        "bench '{}': {total_runs} runs ({iterations} x {} cases)\n  port: {:.3} ms total, {:.3} ms/run, {:.1} runs/s\n",
+        "bench '{}': {total_runs} runs ({iterations} x {} cases, parity checked)\n  port: {:.3} ms total, {:.3} ms/run, {:.1} runs/s (median {:.3} ms, p95 {:.3} ms)\n",
         manifest.unit,
         cases.len(),
         port_total_ms,
         port_mean_ms,
-        cases_per_sec
+        cases_per_sec,
+        port_median_ms,
+        port_p95_ms
     );
-    if let (Some(total), Some(mean)) = (original_total_ms, original_mean_ms) {
+    if let Some((total, mean, median, p95)) = original_stats {
         out.push_str(&format!(
-            "  original: {total:.3} ms total, {mean:.3} ms/run\n"
+            "  original: {total:.3} ms total, {mean:.3} ms/run (median {median:.3} ms, p95 {p95:.3} ms)\n"
         ));
     }
     if let Some(speedup) = speedup {
@@ -3007,27 +3115,32 @@ fn f64_from_usize(value: usize) -> f64 {
     f64::from(u32::try_from(value).unwrap_or(u32::MAX))
 }
 
-fn time_runs(
-    target: &Path,
-    cwd: &Path,
-    cases: &[Case],
-    iterations: usize,
-    shell_command: bool,
-) -> Result<Duration, String> {
+fn time_case(target: &Path, cwd: &Path, case: &Case, shell_command: bool) -> Result<f64, String> {
     let target_string = target.to_string_lossy().into_owned();
-    let mut total = Duration::ZERO;
-    for _ in 0..iterations {
-        for case in cases {
-            let start = Instant::now();
-            let _ = if shell_command {
-                run_shell(&target_string, &case.args, cwd, case.input.as_bytes())?
-            } else {
-                run_program(target, &case.args, cwd, case.input.as_bytes())?
-            };
-            total += start.elapsed();
-        }
+    let start = Instant::now();
+    if shell_command {
+        run_shell(&target_string, &case.args, cwd, case.input.as_bytes())?;
+    } else {
+        run_program(target, &case.args, cwd, case.input.as_bytes())?;
     }
-    Ok(total)
+    Ok(start.elapsed().as_secs_f64() * 1000.0)
+}
+
+fn sample_median_p95(samples: &[f64]) -> (f64, f64) {
+    if samples.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let len = sorted.len();
+    let median = if len.is_multiple_of(2) {
+        (sorted[len / 2 - 1] + sorted[len / 2]) / 2.0
+    } else {
+        sorted[len / 2]
+    };
+    let rank = (len * 95).div_ceil(100).max(1);
+    let p95 = sorted[(rank - 1).min(len - 1)];
+    (median, p95)
 }
 
 pub fn cmd_report(opts: &Options, raw_unit: &str) -> Result<String, String> {
@@ -3722,6 +3835,46 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn record_rejects_unstable_oracle_unless_runs_is_one() {
+        let dir = temp_dir("record-stable");
+        let opts = Options::for_cwd(dir.to_str().unwrap());
+        cmd_bridge(&opts, "flaky").unwrap();
+        write(
+            &dir.join("flaky.sh"),
+            "#!/bin/sh\nn=0\n[ -f counter.txt ] && n=$(cat counter.txt)\nn=$((n + 1))\nprintf '%s' \"$n\"\nprintf '%s' \"$n\" > counter.txt\n",
+        );
+        let inputs = dir.join("inputs.jsonl");
+        write(&inputs, "{\"id\":\"a\",\"input\":\"x\"}\n");
+        let record_opts = Options {
+            cases_file: Some(inputs),
+            cmd: Some("sh flaky.sh".to_string()),
+            no_edge_cases: true,
+            ..opts
+        };
+        let err = cmd_record(&record_opts, "flaky").unwrap_err();
+        assert!(err.contains("unstable oracle"), "unexpected error: {err}");
+        assert!(err.contains("--runs 1"));
+        assert!(!dir.join("blood/flaky/cases/cases.jsonl").exists());
+
+        let _ = fs::remove_file(dir.join("counter.txt"));
+        let single = Options {
+            runs: Some(1),
+            json: true,
+            ..record_opts
+        };
+        let out = cmd_record(&single, "flaky").unwrap();
+        let parsed = crate::json::parse(&out).unwrap();
+        assert_eq!(parsed.get_bool("verified_with_oracle"), Some(true));
+        assert_eq!(parsed.get_i64("oracle_runs"), Some(1));
+        assert_eq!(parsed.get_bool("stability_checked"), Some(false));
+        let cases = load_cases(&dir.join("blood/flaky/cases/cases.jsonl")).unwrap();
+        assert_eq!(cases.len(), 1);
+        assert_eq!(cases[0].expected.as_deref(), Some("1"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn gate_flags_hardcoded_literals_and_tampered_recordings() {
         let dir = temp_dir("gate-static");
@@ -4018,9 +4171,58 @@ mod tests {
         )
         .unwrap();
         assert!(bench.contains("port:"));
+        assert!(bench.contains("parity checked"));
+        assert!(bench.contains("median"));
+        assert!(bench.contains("p95"));
         let package = cmd_package(&opts, "greet").unwrap();
         assert!(package.contains("Packaged 'greet'"));
         assert!(dir.join("blood/greet/dist/greet/bin/greet").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bench_rejects_mismatching_port_before_timing() {
+        if find_compiler().is_none() {
+            eprintln!("skipping: blood compiler not installed");
+            return;
+        }
+        let dir = temp_dir("bench-parity");
+        let opts = Options::for_cwd(dir.to_str().unwrap());
+        cmd_bridge(&opts, "benchbad").unwrap();
+        #[cfg(not(windows))]
+        let command = "cat";
+        #[cfg(windows)]
+        let command = "cmd /C more";
+        let record_opts = Options {
+            cmd: Some(command.to_string()),
+            ..opts.clone()
+        };
+        cmd_record(&record_opts, "benchbad").unwrap();
+        let source = r#"namespace benchbad
+
+pub fn port_benchbad(input: str) -> str {
+    "wrong"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = read_stdin()?
+    std.sys.Stdio.write_out(port_benchbad(input))?
+    0
+}
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    buf.to_str()?
+}
+"#;
+        write(&dir.join("blood/benchbad/src/port.blood"), source);
+        let err = cmd_bench(&opts, "benchbad").unwrap_err();
+        assert!(
+            err.contains("passing port before timing"),
+            "unexpected: {err}"
+        );
+        assert!(err.contains("diff benchbad"));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -24,7 +24,7 @@ Commands:
   worth-it     Profile a workload and estimate whether porting to Blood is worth it
   profile      Profile a Node.js or Python workload and show the hottest functions
   bridge       2. Scaffold a Blood unit package with effect signatures (`needs`/`fails`)
-  record       3a. Record baseline cases into cases/cases.jsonl (adds edge cases with --cmd)
+  record       3a. Record baseline cases into cases/cases.jsonl (stability-checked oracle, adds edge cases with --cmd)
   cases        Inspect recorded cases (--stats, --minimize [--write])
   build        3b. Compile the Blood unit with `blood build`
   diff         3c. Replay recorded cases against the compiled Blood port
@@ -33,7 +33,7 @@ Commands:
   challenge    Compare extra --cases against the original and port (no rebasing)
   shrink       Minimize a failing --input to a smaller counterexample
   drift        Re-run the original command on recorded cases to detect oracle drift
-  bench        3d. Benchmark the port (and the original with --cmd or recorded oracle)
+  bench        3d. Benchmark the port after a parity check (interleaved with --cmd or recorded oracle; median/p95)
   fuzz         3e. Differential fuzz the port against the original command (--keep saves failures)
   shadow       4. Compare the original command and the port side by side
   confidence   Report verification evidence and what recorded cases missed (alias: coverage)
@@ -66,6 +66,7 @@ Options:
   --cases <file>      JSONL case file for record or challenge
   --effects <list>    Comma-separated suggested effects for bridge
   --iterations <n>    Iterations for bench (default 20), fuzz (default 50), or worth-it (default 5)
+  --runs <n>          Oracle runs per case in record to reject unstable outputs (default 2; 1 skips)
   --seed <n>          Deterministic seed for fuzz and gate differential inputs
   --target <x>        Minimum speedup target for worth-it (default 1.30)
   --stats             Show input/output distribution stats for cases
@@ -116,6 +117,7 @@ pub struct Options {
     pub function: Option<String>,
     pub protocol: Option<String>,
     pub arity: Option<usize>,
+    pub runs: Option<usize>,
 }
 
 impl Default for Options {
@@ -148,6 +150,7 @@ impl Default for Options {
             function: None,
             protocol: None,
             arity: None,
+            runs: None,
         }
     }
 }
@@ -357,6 +360,16 @@ pub fn parse_args(args: Vec<String>) -> Result<ParsedArgs, String> {
                         return Err("--iterations must be greater than zero".to_string());
                     }
                     options.iterations = Some(parsed);
+                }
+                "runs" => {
+                    let raw = take_value(name)?;
+                    let parsed = raw
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid value for --runs: '{raw}'"))?;
+                    if parsed == 0 || parsed > 32 {
+                        return Err("--runs must be between 1 and 32".to_string());
+                    }
+                    options.runs = Some(parsed);
                 }
                 "seed" => {
                     let raw = take_value(name)?;
@@ -616,6 +629,39 @@ mod tests {
                 "g".to_string(),
                 "--iterations".to_string(),
                 "0".to_string(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args(vec![
+                "blood-anything".to_string(),
+                "record".to_string(),
+                "g".to_string(),
+                "--runs".to_string(),
+                "0".to_string(),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_oracle_runs_flag() {
+        let parsed = parse_args(vec![
+            "blood-anything".to_string(),
+            "record".to_string(),
+            "greet".to_string(),
+            "--runs".to_string(),
+            "3".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.options.runs, Some(3));
+        assert!(
+            parse_args(vec![
+                "blood-anything".to_string(),
+                "record".to_string(),
+                "greet".to_string(),
+                "--runs".to_string(),
+                "33".to_string(),
             ])
             .is_err()
         );

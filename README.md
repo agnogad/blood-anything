@@ -281,7 +281,7 @@ TypeScript / JavaScript · Python · Java · C · C++ · C# · Go · Rust · Kot
 | `profile [path] --cmd <cmd>` | Run V8 CPU profiler (`node`) or `cProfile` (`python`), list hottest functions with locations, and compute the Amdahl ceiling. |
 | `languages` | List supported source languages, extensions, aliases, package registries, runtimes and native/wrapper harness support (`--json` for the full registry). |
 | `bridge <unit>` | Scaffold `blood/<unit>/` with `package.blood`, `blood-anything.json`, `src/port.blood`, and `cases/`. Add `--language <lang> --file <path> --function <name>` for a `json-function` port (`--protocol`, `--arity` optional). |
-| `record <unit> [--cases <file>] [--cmd <cmd>]` | Write `cases/cases.jsonl`, capture stdout + exit code from the original, and merge a deterministic edge-case suite (`--no-edge-cases` disables; `--cmd` alone works). Function units can omit `--cmd` to use the built-in language harness, and function responses are canonicalized by the protocol comparator. Writes `recorded-from.json` provenance. |
+| `record <unit> [--cases <file>] [--cmd <cmd>]` | Write `cases/cases.jsonl`, capture stdout + exit code from the original, and merge a deterministic edge-case suite (`--no-edge-cases` disables; `--cmd` alone works). The oracle is re-run per case (`--runs`, default 2) and unstable outputs/exit codes are rejected. Function units can omit `--cmd` to use the built-in language harness, and function responses are canonicalized by the protocol comparator. Writes `recorded-from.json` provenance. |
 | `cases <unit>` | Summarize recorded cases; `--stats` shows input/output shapes and sources, `--minimize [--write]` detects/dedupes exact duplicate `(input, args)` while keeping conflicting outputs visible. |
 | `build <unit>` | Run real `blood build <entry> -o <binary>` and record compiler version + source SHA-256 in `target/build.json`. |
 | `diff <unit>` | Replay recorded cases against the compiled Blood binary; exact stdout and exit code match, mismatches grouped by cause with first-diff location (`--all` lists every failure). Writes `.blood-anything/last-diff.json`. |
@@ -292,7 +292,7 @@ TypeScript / JavaScript · Python · Java · C · C++ · C# · Go · Rust · Kot
 | `drift <unit>` | Re-run `original_cmd` on every recorded case and fail if any original answer changed or recording provenance is tampered/invalid. |
 | `shadow <unit>` | Run the original command and compiled port side by side; writes `shadow-report.{json,md}` with mismatch groups. |
 | `fuzz <unit>` | Differential-fuzz with semantic generators (unicode, JSON, shell, numeric edge cases, mutations; `--iterations`, `--seed`); `--shrink` minimizes failures (`--budget`), `--keep` appends failing inputs as `source=fuzz` regression cases and preserves valid provenance. |
-| `bench <unit>` | Time recorded cases against the compiled port (and original when available). |
+| `bench <unit>` | Replay recorded cases first and refuse to time a port that fails parity; then time the compiled port and original (when available) with alternating execution order, reporting total, mean, median, and p95 per run. |
 | `confidence <unit>` *(alias: `coverage`)* | Score verification evidence, recording integrity, literal cleanliness, gate receipt, and list what is not covered. |
 | `obligations` | List every unit under `blood/` and remaining blockers including provenance, literals, and gate receipt (`--check` exits non-zero if blocked). |
 | `gate <unit>` | Run all definition-of-done checks (PASS/FAIL, exit non-zero on failure) and write `.blood-anything/last-gate.json`. |
@@ -310,7 +310,7 @@ TypeScript / JavaScript · Python · Java · C · C++ · C# · Go · Rust · Kot
 | `mcp` | Serve workflow tools over stdio using MCP JSON-RPC 2.0. |
 
 Common flags: `--json`, `--cwd <dir>`, `-h`/`--help`, `-V`/`--version`.
-Command flags: `--language`/`--file`/`--function`/`--protocol`/`--arity` (bridge, record, demo), `--all` (diff), `--no-edge-cases` (record), `--keep`/`--shrink`/`--budget` (fuzz, challenge), `--limit`/`--strict` (mutate), `--input`/`--budget`/`--cmd` (shrink), `--junit` (report), `--write` (cases --minimize or setup), `--stats`/`--minimize` (cases), `--iterations`/`--seed`/`--target`/`--cmd`/`--check`.
+Command flags: `--language`/`--file`/`--function`/`--protocol`/`--arity` (bridge, record, demo), `--all` (diff), `--no-edge-cases`/`--runs` (record), `--keep`/`--shrink`/`--budget` (fuzz, challenge), `--limit`/`--strict` (mutate), `--input`/`--budget`/`--cmd` (shrink), `--junit` (report), `--write` (cases --minimize or setup), `--stats`/`--minimize` (cases), `--iterations`/`--seed`/`--target`/`--cmd`/`--check`.
 
 </details>
 
@@ -357,6 +357,10 @@ A missing compiler is a hard failure for build checks — there is no simulated 
 `blood_languages` · `blood_doctor` · `blood_analyze` · `blood_worth_it` · `blood_profile` · `blood_verifier` · `blood_bridge` · `blood_record` · `blood_cases` · `blood_build` · `blood_diff` · `blood_canary` · `blood_mutate` · `blood_challenge` · `blood_shrink` · `blood_drift` · `blood_shadow` · `blood_fuzz` · `blood_bench` · `blood_confidence` · `blood_obligations` · `blood_gate` · `blood_report` · `blood_map` · `blood_log` · `blood_selftest`
 
 Run `blood-anything setup --write` to merge the server entry into `.mcp.json`.
+
+## Agent skill
+
+For coding agents without MCP, the repository bundles a skill at [`skills/blood-anything/SKILL.md`](./skills/blood-anything/SKILL.md) (shipped with the npm package). It documents the exact-parity loop, verification/measurement rules, the `json-function` protocol, and per-language edge cases in `references/`. Point your agent at that folder or copy it into your agent's skills directory.
 
 ## Security and privacy
 

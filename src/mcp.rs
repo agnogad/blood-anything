@@ -143,7 +143,7 @@ fn tools_list() -> Json {
             (
                 "description",
                 Json::string(
-                    "Record baseline cases for a unit: with --cmd it captures outputs and adds deterministic edge cases even without a cases file.",
+                    "Record baseline cases for a unit: with --cmd it captures outputs and adds deterministic edge cases even without a cases file. The oracle is re-run (default 2 times) and unstable outputs are rejected.",
                 ),
             ),
             (
@@ -160,6 +160,7 @@ fn tools_list() -> Json {
                         ("protocol", "string"),
                         ("arity", "integer"),
                         ("no_edge_cases", "boolean"),
+                        ("runs", "integer"),
                     ],
                     vec!["unit"],
                 ),
@@ -283,7 +284,7 @@ fn tools_list() -> Json {
             (
                 "description",
                 Json::string(
-                    "Benchmark recorded cases against the compiled port (and original command when recorded).",
+                    "Benchmark recorded cases against the compiled port after checking parity, interleaved with the original command when available (median/p95).",
                 ),
             ),
             (
@@ -612,6 +613,7 @@ fn run_tool(name: &str, args: &ToolArgs<'_>) -> Result<Json, Json> {
             opts.cases_file = args.str("cases").map(std::path::PathBuf::from);
             opts.cmd = args.str("cmd").map(str::to_string);
             opts.no_edge_cases = args.bool("no_edge_cases").unwrap_or(false);
+            opts.runs = args.usize("runs");
             args.apply_source_options(&mut opts);
             match cmd_record(&opts, unit) {
                 Ok(out) => Ok(text_result(&out, false)),

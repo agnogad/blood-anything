@@ -1542,9 +1542,9 @@ pub fn cmd_challenge(opts: &Options, raw_unit: &str) -> Result<(bool, String), S
             signature: Some(signature),
         });
         let stored_expected = if function_mode {
-            protocol::canonical_response(&reference_output).unwrap_or(reference_output.clone())
+            protocol::canonical_response(&reference_output).unwrap_or(reference_output)
         } else {
-            reference_output.clone()
+            reference_output
         };
         regression_cases.push(Case {
             id: raw_case.id.clone(),

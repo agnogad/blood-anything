@@ -625,13 +625,13 @@ pub fn generate_held_out(seeds: &[String], count: usize, seed: u64) -> Vec<Strin
             1 => format!("{edit}{base}"),
             2 if !chars.is_empty() => {
                 let pos = pick_index(&mut state, chars.len());
-                let mut out_chars = chars.clone();
+                let mut out_chars = chars;
                 out_chars[pos] = edit.chars().next().unwrap_or('x');
                 out_chars.into_iter().collect()
             }
             _ if !chars.is_empty() => {
                 let pos = pick_index(&mut state, chars.len());
-                let mut out_chars = chars.clone();
+                let mut out_chars = chars;
                 out_chars.remove(pos);
                 out_chars.into_iter().collect()
             }

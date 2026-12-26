@@ -25,7 +25,7 @@ jobs:
       - name: Install Blood compiler
         run: |
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh --version 0.0.19
+          sh install.sh --version 0.0.20
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings

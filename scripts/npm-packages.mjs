@@ -43,8 +43,10 @@ let backupDir
 try {
   fs.mkdirSync(mainDir, { recursive: true })
   fs.cpSync(path.join(root, 'npm/blood-anything'), mainDir, { recursive: true })
+  fs.cpSync(path.join(root, 'skills'), path.join(mainDir, 'skills'), { recursive: true })
   const main = JSON.parse(fs.readFileSync(path.join(mainDir, 'package.json'), 'utf8'))
   main.version = version
+  if (!main.files.includes('skills')) main.files.push('skills')
   if (bundle) {
     delete main.optionalDependencies
     if (!main.files.includes('binaries')) main.files.push('binaries')

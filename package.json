@@ -1,7 +1,7 @@
 {
   "name": "blood-anything",
   "version": "0.4.0",
-  "description": "Rewrite TypeScript/JavaScript, Python, C, Go, Ruby, Java, Kotlin, PHP, C#, Swift, Rust or PowerShell apps in Blood lang, one verified piece at a time, using the real Blood compiler.",
+  "description": "Rewrite apps in 57 languages (Python, JS/TS, Ruby, PHP, Perl, Go, Java, C/C++, Rust, C#, Swift, Kotlin and more) in Blood lang with exact json-function or stdio verification, using the real Blood compiler.",
   "keywords": [
     "blood",
     "blood-lang",

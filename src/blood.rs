@@ -181,6 +181,16 @@ pub struct UnitManifest {
     pub binary: String,
     pub effects: Vec<String>,
     pub original_cmd: Option<String>,
+    /// Source language id from the built-in registry (e.g. "python").
+    pub language: Option<String>,
+    /// Original source file for function-level porting (relative to --cwd or absolute).
+    pub original_file: Option<String>,
+    /// Target function name for `json-function` protocol mode.
+    pub function: Option<String>,
+    /// `None`/`"stdio"` is legacy stdin/stdout byte replay; `"json-function"` is exact JSON function calls.
+    pub protocol: Option<String>,
+    /// Optional argument count used by deterministic function case generation.
+    pub arity: Option<usize>,
 }
 
 impl UnitManifest {
@@ -203,11 +213,73 @@ impl UnitManifest {
             binary,
             effects,
             original_cmd,
+            language: None,
+            original_file: None,
+            function: None,
+            protocol: None,
+            arity: None,
         })
     }
 
+    pub fn is_function_mode(&self) -> bool {
+        self.protocol.as_deref() == Some("json-function")
+            || (self.protocol.as_deref() != Some("stdio") && self.function.is_some())
+    }
+
+    pub fn configure_function(
+        &mut self,
+        language: Option<String>,
+        original_file: Option<String>,
+        function: Option<String>,
+        protocol: Option<String>,
+        arity: Option<usize>,
+    ) -> Result<(), String> {
+        if let Some(lang) = language {
+            let resolved = crate::lang::find(&lang)
+                .ok_or_else(|| format!("unsupported language '{lang}'; run `blood-anything languages` to list supported languages"))?;
+            self.language = Some(resolved.id.to_string());
+        }
+        if let Some(file) = original_file {
+            if file.trim().is_empty() {
+                return Err("--file must not be empty".to_string());
+            }
+            self.original_file = Some(file);
+        }
+        if let Some(name) = function {
+            if name.trim().is_empty() {
+                return Err("--function must not be empty".to_string());
+            }
+            self.function = Some(name);
+        }
+        if let Some(mode) = protocol {
+            let normalized = mode.trim().to_ascii_lowercase();
+            match normalized.as_str() {
+                "auto" => {
+                    self.protocol = if self.function.is_some() {
+                        Some("json-function".to_string())
+                    } else {
+                        None
+                    };
+                }
+                "stdio" => self.protocol = Some("stdio".to_string()),
+                "json-function" => self.protocol = Some("json-function".to_string()),
+                other => {
+                    return Err(format!(
+                        "unsupported protocol '{other}' (expected auto, stdio or json-function)"
+                    ));
+                }
+            }
+        } else if self.function.is_some() && self.protocol.as_deref() != Some("stdio") {
+            self.protocol = Some("json-function".to_string());
+        }
+        if let Some(arity) = arity {
+            self.arity = Some(arity);
+        }
+        Ok(())
+    }
+
     pub fn to_json(&self) -> Json {
-        Json::object(vec![
+        let mut entries = vec![
             ("schema", Json::Int(i64::from(self.schema))),
             ("unit", Json::string(&self.unit)),
             ("package", Json::string(&self.package)),
@@ -223,7 +295,28 @@ impl UnitManifest {
                 "original_cmd",
                 Json::opt_string(self.original_cmd.as_deref()),
             ),
-        ])
+        ];
+        if let Some(language) = &self.language {
+            entries.push(("language", Json::string(language)));
+        }
+        if let Some(file) = &self.original_file {
+            entries.push(("original_file", Json::string(file)));
+        }
+        if let Some(function) = &self.function {
+            entries.push(("function", Json::string(function)));
+        }
+        if let Some(protocol) = &self.protocol {
+            entries.push(("protocol", Json::string(protocol)));
+        }
+        if let Some(arity) = self.arity {
+            entries.push(("arity", Json::Int(i64::try_from(arity).unwrap_or(i64::MAX))));
+        }
+        Json::Object(
+            entries
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value))
+                .collect(),
+        )
     }
 
     pub fn from_json(value: &Json) -> Result<Self, String> {
@@ -283,6 +376,44 @@ impl UnitManifest {
         validate_relative_path("source", &source)?;
         validate_relative_path("cases", &cases)?;
         validate_relative_path("binary", &binary)?;
+        let language = match value.get("language") {
+            Some(Json::Str(lang)) if !lang.trim().is_empty() => Some(lang.trim().to_string()),
+            Some(Json::Str(_)) | Some(Json::Null) | None => None,
+            Some(_) => return Err("manifest field \"language\" must be a string".to_string()),
+        };
+        let original_file = match value.get("original_file") {
+            Some(Json::Str(file)) if !file.trim().is_empty() => Some(file.clone()),
+            Some(Json::Str(_)) | Some(Json::Null) | None => None,
+            Some(_) => {
+                return Err("manifest field \"original_file\" must be a string".to_string());
+            }
+        };
+        let function = match value.get("function") {
+            Some(Json::Str(name)) if !name.trim().is_empty() => Some(name.clone()),
+            Some(Json::Str(_)) | Some(Json::Null) | None => None,
+            Some(_) => return Err("manifest field \"function\" must be a string".to_string()),
+        };
+        let protocol = match value.get("protocol") {
+            Some(Json::Str(protocol)) if !protocol.trim().is_empty() => {
+                let normalized = protocol.trim().to_ascii_lowercase();
+                if !matches!(normalized.as_str(), "stdio" | "json-function" | "auto") {
+                    return Err(format!(
+                        "manifest field \"protocol\" has unsupported value '{protocol}'"
+                    ));
+                }
+                Some(normalized)
+            }
+            Some(Json::Str(_)) | Some(Json::Null) | None => None,
+            Some(_) => return Err("manifest field \"protocol\" must be a string".to_string()),
+        };
+        let arity = match value.get("arity") {
+            Some(Json::Int(raw)) => Some(
+                usize::try_from(*raw)
+                    .map_err(|_| "manifest field \"arity\" out of range".to_string())?,
+            ),
+            Some(Json::Null) | None => None,
+            Some(_) => return Err("manifest field \"arity\" must be an integer".to_string()),
+        };
         Ok(Self {
             schema,
             unit: clean,
@@ -293,6 +424,11 @@ impl UnitManifest {
             binary,
             effects,
             original_cmd,
+            language,
+            original_file,
+            function,
+            protocol,
+            arity,
         })
     }
 
@@ -440,10 +576,154 @@ test "port stub identity" {
         .replace("__PACKAGE__", &package)
 }
 
+fn blood_ident(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() || out.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
+    out
+}
+
+/// Blood scaffold for a `json-function` port unit. The request on stdin is
+/// `{"fn":"<function>","args":[...]}` and `main` emits the canonical
+/// `{ok,value|error,stdout,stderr}` JSON response.
+pub fn function_port_template(
+    unit: &str,
+    function: &str,
+    arity: Option<usize>,
+    effects: &[String],
+    language: Option<&str>,
+    original_file: Option<&str>,
+) -> String {
+    let package = package_name_for(unit);
+    let fn_ident = format!("port_{}", blood_ident(function));
+    let fn_json = crate::json::Json::string(function).to_compact_string();
+    let fn_escaped = function.replace('\\', "\\\\").replace('"', "\\\"");
+    let effect_line = if effects.is_empty() {
+        "Console".to_string()
+    } else {
+        effects.join(", ")
+    };
+    let mut arg_lines = String::new();
+    let listed = arity.unwrap_or(1);
+    for idx in 0..listed.min(16) {
+        arg_lines.push_str(&format!(
+            "//   let a{idx} = args.at({idx}) ?? std.json.Value.Null\n"
+        ));
+    }
+    if arg_lines.is_empty() {
+        arg_lines.push_str("//   (zero-argument function: use `args` directly if needed)\n");
+    }
+    let language_label = language.unwrap_or("original language");
+    let file_label = original_file.unwrap_or("(unknown original file)");
+    let template = r#"// Blood port generated by blood-anything (unit: __UNIT__).
+// Function port: __FUNCTION__  (language: __LANGUAGE__, source: __FILE__)
+// Suggested effects from analysis: __EFFECTS__
+//
+// Harness contract (`json-function` protocol):
+//   stdin  : {"fn":"__FUNCTION__","args":[...]}   (one JSON request)
+//   stdout : {"ok":true,"value":...,"stdout":"","stderr":""}
+//         or {"ok":false,"error":{"type":"...","message":"..."},"stdout":"","stderr":""}
+//
+// Values use the same type-preserving markers as rust-anything when JSON alone
+// would lose a distinction: {"$float":"1.0"}, {"$num":"NaN"} / "Infinity" /
+// "-0", {"$int":"9007199254740993"}, {"$undefined":true}, {"$sym":"name"},
+// {"$bytes":"<base64>"}, {"$tuple":[...]}, {"$set":[...]}, {"$hash":[[k,v]]}.
+// The comparator checks types, values, object key sets, error type/message,
+// stdout, stderr and the protocol envelope exactly (key order is ignored).
+//
+// Blood tips:
+//   - Declare capabilities with `needs { ... }` and errors with `fails { ... }`.
+//   - Keep ported logic pure; wire stdin/stdout only in `main`/`handle`.
+//   - Replace the body of __FUNC__ with a faithful port of __FUNCTION__.
+//   - Inputs available as:
+__ARG_HINTS__
+
+namespace __PACKAGE__
+
+pub fn __FUNC__(args: std.json.Value) -> std.json.Value {
+    let arg0 = args.at(0) ?? std.json.Value.Null
+    response_ok(arg0)
+}
+
+priv fn response_ok(value: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("ok", std.json.Value.Bool { value: true })
+    obj.push("value", value)
+    obj.push("stdout", std.json.Value.Str { value: "" })
+    obj.push("stderr", std.json.Value.Str { value: "" })
+    obj.finish()
+}
+
+priv fn response_err(kind: str, message: str) -> std.json.Value {
+    let err = std.json.object()
+    err.push("type", std.json.Value.Str { value: kind.clone() })
+    err.push("message", std.json.Value.Str { value: message.clone() })
+    let obj = std.json.object()
+    obj.push("ok", std.json.Value.Bool { value: false })
+    obj.push("error", err.finish())
+    obj.push("stdout", std.json.Value.Str { value: "" })
+    obj.push("stderr", std.json.Value.Str { value: "" })
+    obj.finish()
+}
+
+pub fn handle(request: std.json.Value) -> std.json.Value {
+    let name = request.get_view("fn") ?? return response_err("BadRequest", "missing fn")
+    let fn_name = name.as_str() ?? ""
+    let args = request.get_view("args") ?? std.json.Value.Null
+    match fn_name {
+        __FUNCTION_JSON__ => __FUNC__(args),
+        _ => response_err("UnknownFunction", fn_name),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let input = read_stdin()?
+    let request = std.json.Value.parse(input)?
+    let response = handle(request)
+    std.sys.Stdio.write_out(response.encode())?
+    0
+}
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    buf.to_str()?
+}
+
+test "response envelope" {
+    let request = std.json.Value.parse("{\"fn\":\"__FUNCTION_ESCAPED__\",\"args\":[]}")?
+    let response = handle(request)
+    let ok = try { response.get("ok")? } catch { _ => std.json.Value.Null }
+    assert ok.as_bool().is_some()
+}
+"#;
+    template
+        .replace("__UNIT__", unit)
+        .replace("__FUNCTION_ESC__", &fn_escaped)
+        .replace("__FUNCTION_ESCAPED__", &fn_escaped)
+        .replace("__FUNCTION_JSON__", &fn_json)
+        .replace("__FUNCTION__", function)
+        .replace("__LANGUAGE__", language_label)
+        .replace("__FILE__", file_label)
+        .replace("__EFFECTS__", &effect_line)
+        .replace("__ARG_HINTS__", arg_lines.trim_end())
+        .replace("__FUNC__", &fn_ident)
+        .replace("__PACKAGE__", &package)
+}
+
 pub fn gitignore_template() -> &'static str {
     ".blood/\ntarget/\ndist/\n"
 }
 
+#[cfg(test)]
 pub fn scaffold_unit(
     cwd: &Path,
     raw_unit: &str,
@@ -451,7 +731,16 @@ pub fn scaffold_unit(
     original_cmd: Option<String>,
     force: bool,
 ) -> Result<(UnitPaths, UnitManifest), String> {
-    let unit = sanitize_unit_name(raw_unit)?;
+    let manifest = UnitManifest::new(raw_unit, effects, original_cmd)?;
+    scaffold_unit_with_manifest(cwd, manifest, force)
+}
+
+pub fn scaffold_unit_with_manifest(
+    cwd: &Path,
+    manifest: UnitManifest,
+    force: bool,
+) -> Result<(UnitPaths, UnitManifest), String> {
+    let unit = manifest.unit.clone();
     let dir = unit_dir(cwd, &unit);
     let manifest_path = dir.join("blood-anything.json");
     if manifest_path.exists() && !force {
@@ -460,14 +749,25 @@ pub fn scaffold_unit(
             dir.display()
         ));
     }
-    let manifest = UnitManifest::new(&unit, effects, original_cmd)?;
     let paths = UnitPaths::new(cwd, &unit, &manifest);
     write_file_atomic(
         &paths.package,
         &package_template(&manifest.package, &manifest.entry),
     )?;
     manifest.save(&dir)?;
-    write_file_atomic(&paths.source, &port_stub_template(&unit, &manifest.effects))?;
+    let source = if manifest.is_function_mode() {
+        function_port_template(
+            &unit,
+            manifest.function.as_deref().unwrap_or("main"),
+            manifest.arity,
+            &manifest.effects,
+            manifest.language.as_deref(),
+            manifest.original_file.as_deref(),
+        )
+    } else {
+        port_stub_template(&unit, &manifest.effects)
+    };
+    write_file_atomic(&paths.source, &source)?;
     write_file_atomic(&dir.join("cases").join(".gitkeep"), "")?;
     write_file_atomic(&dir.join(".gitignore"), gitignore_template())?;
     Ok((paths, manifest))

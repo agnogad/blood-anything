@@ -6,11 +6,14 @@ mod cli;
 mod diagnostics;
 mod extras;
 mod fs_util;
+mod harness;
 mod json;
+mod lang;
 mod mcp;
 mod mutate;
 mod process;
 mod profile;
+mod protocol;
 mod provenance;
 mod sha256;
 mod shrink;
@@ -48,6 +51,14 @@ fn run() -> Result<bool, String> {
         }
         "version" => {
             println!("blood-anything {VERSION}");
+            Ok(true)
+        }
+        "languages" => {
+            if opts.json {
+                println!("{}", lang::list_json());
+            } else {
+                print!("{}", lang::list_human());
+            }
             Ok(true)
         }
         "doctor" => {

@@ -4,6 +4,44 @@ All notable changes to this project are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- `languages` command and 57-language registry with extensions, aliases, comment
+  syntax, package registries, runtime detection, and native/wrapper harness
+  status. `analyze` now uses the registry (including import/effect heuristics
+  for Java/Kotlin/Scala/Groovy, C#/F#, Swift, Dart, Lua, R, Elixir,
+  Objective-C, and Shell) and `doctor` reports native harness availability.
+- `json-function` exact function-port protocol (`--language`, `--file`,
+  `--function`, `--protocol`, `--arity` on `bridge`/`record`): stdin
+  `{"fn":"name","args":[...]}`, stdout canonical
+  `{ok,value|error,stdout,stderr}` with type-preserving markers for
+  NaN/Infinity/-0, float vs int, big ints, undefined, symbols, bytes/buffers,
+  tuples, sets, maps/hashes, regexps, dates, complex numbers, ranges, errors,
+  and captured streams.
+- Built-in native oracle drivers for Python, JavaScript/TypeScript, Ruby, PHP,
+  and Perl, plus wrapper-command support for every other language.
+- Exact response comparator that checks types, values, object key sets (ignoring
+  key order), array order, error class/message, stdout/stderr, envelope shape,
+  marker distinctions, and exit codes. Function mode is wired through `bridge`,
+  `record` (canonicalized inputs/expected responses plus deterministic typed edge
+  cases and function fuzz/differential generators), `diff`, `canary`, `mutate`,
+  `challenge`, `shrink`, `drift`, `shadow`, `fuzz`, `gate`, `report`,
+  `confidence`, and `obligations`.
+- Blood function port scaffold with a working `std.json` request handler,
+  `response_ok`/`response_err` helpers, and a compile-checked envelope test;
+  manifest schema 1 remains backward compatible and only writes new fields
+  (`language`, `original_file`, `function`, `protocol`, `arity`) when set.
+- MCP: added `blood_languages` and extended `blood_bridge`/`blood_record` with
+  language/file/function/protocol/arity arguments.
+
+### Changed
+
+- Legacy stdin/stdout units keep byte-exact comparison and behavior unchanged.
+- `gate` differential checks and `shrink`/`shadow`/`fuzz` can resolve a function
+  unit's oracle automatically from the manifest instead of requiring `--cmd`.
+
 ## 0.4.0 — 2026-12-23
 
 ### Added

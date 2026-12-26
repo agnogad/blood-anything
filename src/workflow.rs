@@ -1,21 +1,25 @@
 use crate::analyze::{analyze_repo, format_analysis_human};
 use crate::blood::{
     BuildResult, UnitManifest, UnitPaths, balanced_delimiters, build_unit, compiler_missing_error,
-    detect_tests, ensure_built, find_compiler, load_unit, run_check, run_tests, scaffold_unit,
-    source_has_unsafe, unit_dir,
+    detect_tests, ensure_built, find_compiler, load_unit, run_check, run_tests, source_has_unsafe,
+    unit_dir,
 };
 use crate::cases::{
-    Case, edge_cases, generate_held_out, generate_inputs, load_cases, merge_cases,
-    validate_recorded, write_cases,
+    Case, edge_cases, function_edge_cases, generate_function_inputs, generate_held_out,
+    generate_inputs, load_cases, merge_cases, validate_recorded, write_cases,
 };
 use crate::cli::{Options, VERSION};
-use crate::diagnostics::{MismatchSignature, classify_mismatch, find_hardcoded_outputs};
+use crate::diagnostics::{
+    FirstDiff, MismatchSignature, classify_mismatch, find_hardcoded_outputs, fnv64_hex,
+};
 use crate::fs_util::find_in_path;
 use crate::fs_util::tool_version;
 use crate::fs_util::write_file_atomic;
+use crate::harness;
 use crate::json::Json;
 use crate::mutate::plan_mutations;
 use crate::process::{run_program, run_program_with_timeout, run_shell};
+use crate::protocol::{self, ResponseDiff};
 use crate::provenance::{
     GateReceipt, cases_digest, check_integrity, check_integrity_ignoring_file,
     current_verifier_sha256, now_epoch_secs, receipt_dir, write_gate_receipt, write_recording_meta,
@@ -94,6 +98,7 @@ pub fn cmd_doctor(opts: &Options) -> String {
             ("blood_compiler", compiler_json),
             ("clang", Json::opt_string(clang.as_deref())),
             ("runtimes", runtime_json),
+            ("native_harnesses", harness::language_support_json()),
         ])
         .to_compact_string();
     }
@@ -126,6 +131,25 @@ pub fn cmd_doctor(opts: &Options) -> String {
             None => out.push_str(&format!("  {name:<14} : missing\n")),
         }
     }
+    out.push_str("  language harnesses (json-function):\n");
+    for language in crate::lang::all()
+        .iter()
+        .filter(|language| language.harness == crate::lang::HarnessKind::Native)
+    {
+        match crate::lang::runtime_for_command(language) {
+            Some((runtime, path)) => out.push_str(&format!(
+                "    {:<12} : native ({} at {})\n",
+                language.id,
+                runtime,
+                path.display()
+            )),
+            None => out.push_str(&format!(
+                "    {:<12} : native (runtime missing: {})\n",
+                language.id,
+                language.runtimes.join(", ")
+            )),
+        }
+    }
     if !compiler_supported {
         out.push_str("\nInstall or upgrade Blood:\n  curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh\n  sh install.sh\n  export PATH=\"$HOME/.blood/bin:$PATH\"\n");
     }
@@ -137,17 +161,27 @@ pub fn cmd_bridge(opts: &Options, raw_unit: &str) -> Result<String, String> {
         .effects
         .clone()
         .unwrap_or_else(|| vec!["Console".to_string()]);
+    let mut manifest = UnitManifest::new(raw_unit, effects, opts.cmd.clone())?;
+    configure_manifest_from_options(&mut manifest, opts)?;
     let (paths, manifest) =
-        scaffold_unit(&opts.cwd, raw_unit, effects, opts.cmd.clone(), opts.force)?;
+        crate::blood::scaffold_unit_with_manifest(&opts.cwd, manifest, opts.force)?;
     let _ = crate::audit::append_event(
         &opts.cwd,
         "bridge",
         Some(&manifest.unit),
         "ok",
-        &format!("scaffolded package {}", manifest.package),
+        &format!(
+            "scaffolded package {} ({})",
+            manifest.package,
+            if manifest.is_function_mode() {
+                "json-function"
+            } else {
+                "stdio"
+            }
+        ),
     );
     if opts.json {
-        Ok(Json::object(vec![
+        let mut entries = vec![
             ("schema", Json::Int(1)),
             ("unit", Json::string(&manifest.unit)),
             ("package", Json::string(&manifest.package)),
@@ -159,8 +193,35 @@ pub fn cmd_bridge(opts: &Options, raw_unit: &str) -> Result<String, String> {
                 "original_cmd",
                 Json::opt_string(manifest.original_cmd.as_deref()),
             ),
-        ])
-        .to_compact_string())
+            (
+                "protocol",
+                Json::string(if manifest.is_function_mode() {
+                    "json-function"
+                } else {
+                    "stdio"
+                }),
+            ),
+        ];
+        if let Some(language) = &manifest.language {
+            entries.push(("language", Json::string(language)));
+        }
+        if let Some(function) = &manifest.function {
+            entries.push(("function", Json::string(function)));
+        }
+        if let Some(file) = &manifest.original_file {
+            entries.push(("original_file", Json::string(file)));
+        }
+        Ok(Json::object(entries).to_compact_string())
+    } else if manifest.is_function_mode() {
+        Ok(format!(
+            "Bridged Blood function unit '{}' at {}\n  - package.blood (entry: {})\n  - blood-anything.json (protocol: json-function, function: {})\n  - src/port.blood (request handler scaffold)\n  - cases/.gitkeep\nNext: blood-anything record {} (uses the built-in {} driver or --cmd wrapper)",
+            manifest.unit,
+            paths.dir.display(),
+            manifest.entry,
+            manifest.function.as_deref().unwrap_or("?"),
+            manifest.unit,
+            manifest.language.as_deref().unwrap_or("language")
+        ))
     } else {
         Ok(format!(
             "Bridged Blood unit '{}' at {}\n  - package.blood (entry: {})\n  - blood-anything.json\n  - src/port.blood\n  - cases/.gitkeep\nNext: blood-anything record {} --cmd '<original command>'",
@@ -174,7 +235,9 @@ pub fn cmd_bridge(opts: &Options, raw_unit: &str) -> Result<String, String> {
 
 pub fn cmd_record(opts: &Options, raw_unit: &str) -> Result<String, String> {
     let (paths, mut manifest) = load_unit(&opts.cwd, raw_unit)?;
-    if opts.cases_file.is_none() && opts.cmd.is_none() {
+    configure_manifest_from_options(&mut manifest, opts)?;
+    let function_mode = manifest.is_function_mode();
+    if opts.cases_file.is_none() && opts.cmd.is_none() && !function_mode {
         return Err(format!(
             "record requires --cases <file> or --cmd '<original command>' for '{}' (with --cmd alone it records a built-in edge-case suite)",
             manifest.unit
@@ -185,7 +248,42 @@ pub fn cmd_record(opts: &Options, raw_unit: &str) -> Result<String, String> {
         None => Vec::new(),
     };
 
-    let used_oracle = opts.cmd.is_some();
+    let mut command = opts
+        .cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|cmd| !cmd.is_empty())
+        .map(str::to_string);
+    if command.is_none() && function_mode {
+        let needs_oracle = cases.is_empty() || cases.iter().any(|case| case.expected.is_none());
+        if needs_oracle {
+            match harness::resolve_oracle(&manifest, &opts.cwd, None) {
+                Ok(resolved) => command = Some(resolved),
+                Err(err) => {
+                    let manual_ok = opts.cases_file.is_some()
+                        && !cases.is_empty()
+                        && cases.iter().all(|case| case.expected.is_some());
+                    if !manual_ok {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+    }
+
+    if function_mode {
+        let function = manifest
+            .function
+            .clone()
+            .unwrap_or_else(|| "main".to_string());
+        for case in &mut cases {
+            let (_, canonical) = protocol::normalize_request(&case.input, Some(&function))
+                .map_err(|err| format!("case '{}': {err}", case.id))?;
+            case.input = canonical;
+        }
+    }
+
+    let used_oracle = command.is_some();
     let mut edge_added = 0usize;
     if used_oracle && !opts.no_edge_cases {
         for case in &mut cases {
@@ -193,10 +291,29 @@ pub fn cmd_record(opts: &Options, raw_unit: &str) -> Result<String, String> {
                 case.source = Some("input".to_string());
             }
         }
-        edge_added = merge_cases(&mut cases, edge_cases());
+        let generated = if function_mode {
+            function_edge_cases(
+                manifest.function.as_deref().unwrap_or("main"),
+                manifest.arity,
+            )
+        } else {
+            edge_cases()
+        };
+        edge_added = merge_cases(&mut cases, generated);
     }
-    if let Some(command) = &opts.cmd {
+    if let Some(command) = &command {
         for case in &mut cases {
+            if function_mode {
+                let function = manifest
+                    .function
+                    .clone()
+                    .unwrap_or_else(|| "main".to_string());
+                if let Ok((_, canonical)) =
+                    protocol::normalize_request(&case.input, Some(&function))
+                {
+                    case.input = canonical;
+                }
+            }
             let captured = run_shell(command, &case.args, &opts.cwd, case.input.as_bytes())
                 .map_err(|err| {
                     format!(
@@ -204,10 +321,33 @@ pub fn cmd_record(opts: &Options, raw_unit: &str) -> Result<String, String> {
                         case.id
                     )
                 })?;
-            case.expected = Some(captured.stdout_str());
-            case.exit_code = Some(captured.exit_code());
+            if function_mode {
+                let canonical = protocol::canonical_response(&captured.stdout_str()).map_err(|err| {
+                    format!(
+                        "original oracle for case '{}' did not return a valid json-function response: {err}; stdout: \"{}\", stderr: \"{}\"",
+                        case.id,
+                        preview(&captured.stdout_str(), 160),
+                        preview(&captured.stderr_str(), 160)
+                    )
+                })?;
+                case.expected = Some(canonical);
+                case.exit_code = Some(captured.exit_code());
+            } else {
+                case.expected = Some(captured.stdout_str());
+                case.exit_code = Some(captured.exit_code());
+            }
         }
         manifest.with_original_cmd(Some(command.clone()));
+    } else if function_mode {
+        for case in &mut cases {
+            let expected = case.expected_output()?.to_string();
+            let canonical = protocol::canonical_response(&expected)
+                .map_err(|err| format!("case '{}': {err}", case.id))?;
+            case.expected = Some(canonical);
+            if case.exit_code.is_none() {
+                case.exit_code = Some(0);
+            }
+        }
     } else {
         for case in &cases {
             case.expected_output()?;
@@ -222,8 +362,6 @@ pub fn cmd_record(opts: &Options, raw_unit: &str) -> Result<String, String> {
                 .unwrap_or_else(|| "(generated)".to_string())
         ));
     }
-    // Wrap very large outputs? No, store exact output. Reject pathological sizes
-    // only when the recorded case makes the JSONL impossible to keep safe.
     write_cases(&paths.cases, &cases)?;
     manifest.save(&paths.dir)?;
     let meta = write_recording_meta(&opts.cwd, &paths, &manifest, &cases, VERSION)?;
@@ -242,7 +380,7 @@ pub fn cmd_record(opts: &Options, raw_unit: &str) -> Result<String, String> {
 
     let count = cases.len();
     if opts.json {
-        Ok(Json::object(vec![
+        let mut entries = vec![
             ("schema", Json::Int(1)),
             ("unit", Json::string(&manifest.unit)),
             (
@@ -261,11 +399,22 @@ pub fn cmd_record(opts: &Options, raw_unit: &str) -> Result<String, String> {
                 "original_cmd",
                 Json::opt_string(manifest.original_cmd.as_deref()),
             ),
-        ])
-        .to_compact_string())
+            (
+                "protocol",
+                Json::string(if function_mode {
+                    "json-function"
+                } else {
+                    "stdio"
+                }),
+            ),
+        ];
+        if let Some(function) = &manifest.function {
+            entries.push(("function", Json::string(function)));
+        }
+        Ok(Json::object(entries).to_compact_string())
     } else {
         let note = if used_oracle {
-            " (expected outputs captured from the original command)"
+            " (expected outputs captured from the original oracle)"
         } else {
             " (expected outputs taken from the cases file)"
         };
@@ -341,10 +490,6 @@ impl ReplayReport {
     }
 }
 
-fn answers_match(expected: &str, expected_exit: i32, got: &str, got_exit: i32) -> bool {
-    expected == got && expected_exit == got_exit
-}
-
 /// Deterministically alter an expected stdout value so canary checks can prove
 /// the comparator rejects a corrupted oracle answer.
 pub(crate) fn altered_answer(text: &str) -> String {
@@ -360,7 +505,176 @@ pub(crate) fn altered_answer(text: &str) -> String {
     }
 }
 
-fn replay_cases(binary: &Path, cwd: &Path, cases: &[Case]) -> Result<ReplayReport, String> {
+fn signature_from_response_diff(
+    diff: &ResponseDiff,
+    expected_exit: i32,
+    got_exit: i32,
+) -> MismatchSignature {
+    let mut key = diff.key();
+    let mut context = diff.describe();
+    if expected_exit != got_exit {
+        key.push_str(&format!(";exit:{expected_exit}->{got_exit}"));
+        context.push_str(&format!("; exit {expected_exit} -> {got_exit}"));
+    }
+    MismatchSignature {
+        id: fnv64_hex(&key)[..8].to_string(),
+        key,
+        category: diff.category(),
+        first_diff: Some(FirstDiff {
+            line: diff.line.unwrap_or(1),
+            column: diff.column.unwrap_or(1),
+            kind: diff.kind,
+            context,
+        }),
+    }
+}
+
+fn outputs_match(
+    function_mode: bool,
+    expected: &str,
+    expected_exit: i32,
+    got: &str,
+    got_exit: i32,
+) -> bool {
+    if expected_exit != got_exit {
+        return false;
+    }
+    if function_mode {
+        protocol::responses_match(expected, got)
+    } else {
+        expected == got
+    }
+}
+
+fn classify_output(
+    function_mode: bool,
+    expected: &str,
+    expected_exit: i32,
+    got: &str,
+    got_exit: i32,
+) -> MismatchSignature {
+    if function_mode && let Some(diff) = protocol::compare_responses(expected, got) {
+        return signature_from_response_diff(&diff, expected_exit, got_exit);
+    }
+    classify_mismatch(expected, got, expected_exit, got_exit)
+}
+
+fn alter_expected_output(function_mode: bool, expected: &str) -> String {
+    if function_mode {
+        protocol::altered_response(expected)
+    } else {
+        altered_answer(expected)
+    }
+}
+
+fn configure_manifest_from_options(
+    manifest: &mut UnitManifest,
+    opts: &Options,
+) -> Result<(), String> {
+    let mut language = opts.language.clone();
+    if language.is_none() {
+        if let Some(path) = &opts.source_file {
+            language = crate::lang::from_path(path).map(|lang| lang.id.to_string());
+        } else if manifest.language.is_none()
+            && let Some(file) = &manifest.original_file
+        {
+            language = crate::lang::from_path(Path::new(file)).map(|lang| lang.id.to_string());
+        }
+    }
+    let original_file = opts
+        .source_file
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned());
+    manifest.configure_function(
+        language,
+        original_file,
+        opts.function.clone(),
+        opts.protocol.clone(),
+        opts.arity,
+    )?;
+    if opts.protocol.is_none()
+        && opts.function.is_some()
+        && manifest.protocol.as_deref() != Some("stdio")
+    {
+        manifest.protocol = Some("json-function".to_string());
+    }
+    if manifest.protocol.as_deref() == Some("json-function") && manifest.function.is_none() {
+        return Err(format!(
+            "unit '{}' uses json-function protocol but has no function name; pass --function <name>",
+            manifest.unit
+        ));
+    }
+    if manifest.is_function_mode() && manifest.arity.is_none() {
+        if let Some(arity) = harness::probe_arity(manifest, &opts.cwd) {
+            manifest.arity = Some(arity);
+        } else {
+            manifest.arity = Some(1);
+        }
+    }
+    Ok(())
+}
+
+fn resolve_oracle_command(
+    opts: &Options,
+    manifest: &UnitManifest,
+    purpose: &str,
+) -> Result<String, String> {
+    if let Some(command) = opts
+        .cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|cmd| !cmd.is_empty())
+    {
+        return Ok(command.to_string());
+    }
+    if manifest.is_function_mode() {
+        return harness::resolve_oracle(manifest, &opts.cwd, None).map_err(|err| {
+            format!(
+                "{purpose} requires an original oracle for '{}': {err}",
+                manifest.unit
+            )
+        });
+    }
+    manifest.original_cmd.clone().ok_or_else(|| {
+        format!(
+            "{purpose} requires an original command for '{}'; run `blood-anything record {} --cmd '<command>'` or pass --cmd",
+            manifest.unit, manifest.unit
+        )
+    })
+}
+
+fn function_shape(manifest: &UnitManifest) -> (&str, Option<usize>) {
+    (
+        manifest.function.as_deref().unwrap_or("main"),
+        manifest.arity,
+    )
+}
+
+fn generated_inputs(
+    manifest: &UnitManifest,
+    cases: &[Case],
+    count: usize,
+    seed: u64,
+    held_out: bool,
+) -> Vec<String> {
+    if manifest.is_function_mode() {
+        let (function, arity) = function_shape(manifest);
+        return generate_function_inputs(function, arity, count, seed);
+    }
+    let seeds: Vec<String> = cases.iter().map(|case| case.input.clone()).collect();
+    if held_out {
+        generate_held_out(&seeds, count, seed)
+    } else {
+        generate_inputs(&seeds, count, seed)
+    }
+}
+
+fn replay_cases(
+    binary: &Path,
+    cwd: &Path,
+    cases: &[Case],
+    function_mode: bool,
+) -> Result<ReplayReport, String> {
     let mut outcomes = Vec::with_capacity(cases.len());
     let mut matched = 0usize;
     for case in cases {
@@ -370,16 +684,20 @@ fn replay_cases(binary: &Path, cwd: &Path, cases: &[Case]) -> Result<ReplayRepor
             .map_err(|err| format!("failed to run port binary for case '{}': {err}", case.id))?;
         let got_exit = captured.exit_code();
         let got = captured.stdout_str();
-        let output_match = captured.stdout == expected.as_bytes();
-        let exit_match = got_exit == expected_exit;
-        let passed = output_match && exit_match;
+        let passed = outputs_match(function_mode, &expected, expected_exit, &got, got_exit);
         if passed {
             matched += 1;
         }
         let signature = if passed {
             None
         } else {
-            Some(classify_mismatch(&expected, &got, expected_exit, got_exit))
+            Some(classify_output(
+                function_mode,
+                &expected,
+                expected_exit,
+                &got,
+                got_exit,
+            ))
         };
         outcomes.push(CaseOutcome {
             id: case.id.clone(),
@@ -614,7 +932,7 @@ pub fn cmd_diff(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
     let cases = load_cases(&paths.cases)?;
     validate_recorded(&cases)?;
     let binary = ensure_built(&paths, &manifest)?;
-    let report = replay_cases(&binary, &opts.cwd, &cases)?;
+    let report = replay_cases(&binary, &opts.cwd, &cases, manifest.is_function_mode())?;
     let passed = report.passed();
     // Save a compact local receipt so `next` and `confidence` can see it.
     let source_sha = fs::read(&paths.source)
@@ -685,14 +1003,16 @@ pub fn cmd_canary(opts: &Options, raw_unit: &str) -> Result<(bool, String), Stri
     let cases = load_cases(&paths.cases)?;
     validate_recorded(&cases)?;
     let binary = ensure_built(&paths, &manifest)?;
-    let report = replay_cases(&binary, &opts.cwd, &cases)?;
+    let function_mode = manifest.is_function_mode();
+    let report = replay_cases(&binary, &opts.cwd, &cases, function_mode)?;
     let total = report.outcomes.len();
     let mut accepted = 0usize;
     let mut altered_rejected = 0usize;
     let mut altered_exit_rejected = 0usize;
     let mut failures: Vec<String> = Vec::new();
     for outcome in &report.outcomes {
-        if !answers_match(
+        if !outputs_match(
+            function_mode,
             &outcome.expected,
             outcome.expected_exit,
             &outcome.got,
@@ -705,9 +1025,10 @@ pub fn cmd_canary(opts: &Options, raw_unit: &str) -> Result<(bool, String), Stri
             continue;
         }
         accepted += 1;
-        let altered = altered_answer(&outcome.expected);
+        let altered = alter_expected_output(function_mode, &outcome.expected);
         if altered != outcome.got
-            && !answers_match(
+            && !outputs_match(
+                function_mode,
                 &altered,
                 outcome.expected_exit,
                 &outcome.got,
@@ -717,13 +1038,14 @@ pub fn cmd_canary(opts: &Options, raw_unit: &str) -> Result<(bool, String), Stri
             altered_rejected += 1;
         } else {
             failures.push(format!(
-                "case '{}': comparator accepted an altered stdout expectation",
+                "case '{}': comparator accepted an altered expected answer",
                 outcome.id
             ));
         }
         let altered_exit = if outcome.expected_exit == 0 { 1 } else { 0 };
         if altered_exit != outcome.got_exit
-            && !answers_match(
+            && !outputs_match(
+                function_mode,
                 &outcome.expected,
                 altered_exit,
                 &outcome.got,
@@ -799,12 +1121,19 @@ fn shrink_mismatch_input(
     args: &[String],
     input: &str,
     budget: usize,
+    manifest: &UnitManifest,
 ) -> crate::shrink::ShrinkResult {
+    let function_mode = manifest.is_function_mode();
+    let function = manifest.function.as_deref();
     shrink_with(input, budget, |candidate| {
+        if function_mode && crate::protocol::parse_request(candidate, function).is_err() {
+            return false;
+        }
         let original = run_shell(command, args, cwd, candidate.as_bytes());
         let port = run_program(binary, args, cwd, candidate.as_bytes());
         match (original, port) {
-            (Ok(original), Ok(port)) => !answers_match(
+            (Ok(original), Ok(port)) => !outputs_match(
+                function_mode,
                 &original.stdout_str(),
                 original.exit_code(),
                 &port.stdout_str(),
@@ -830,21 +1159,14 @@ pub fn cmd_shrink(opts: &Options, raw_unit: &str) -> Result<(bool, String), Stri
         ));
     }
     validate_recorded(&cases)?;
-    let command = opts
-        .cmd
-        .clone()
-        .or_else(|| manifest.original_cmd.clone())
-        .ok_or_else(|| {
-            format!(
-                "shrink requires an original command for '{}'; pass --cmd or record with --cmd",
-                manifest.unit
-            )
-        })?;
+    let function_mode = manifest.is_function_mode();
+    let command = resolve_oracle_command(opts, &manifest, "shrink")?;
     let binary = ensure_built(&paths, &manifest)?;
     let args = cases[0].args.clone();
     let original = run_shell(&command, &args, &opts.cwd, input.as_bytes())?;
     let port = run_program(&binary, &args, &opts.cwd, input.as_bytes())?;
-    if answers_match(
+    if outputs_match(
+        function_mode,
         &original.stdout_str(),
         original.exit_code(),
         &port.stdout_str(),
@@ -868,23 +1190,14 @@ pub fn cmd_shrink(opts: &Options, raw_unit: &str) -> Result<(bool, String), Stri
         return Ok((false, text));
     }
     let budget = opts.budget.unwrap_or(64);
-    let result = shrink_with(input, budget, |candidate| {
-        let original = run_shell(&command, &args, &opts.cwd, candidate.as_bytes());
-        let port = run_program(&binary, &args, &opts.cwd, candidate.as_bytes());
-        match (original, port) {
-            (Ok(original), Ok(port)) => !answers_match(
-                &original.stdout_str(),
-                original.exit_code(),
-                &port.stdout_str(),
-                port.exit_code(),
-            ),
-            _ => false,
-        }
-    });
+    let result = shrink_mismatch_input(
+        &command, &binary, &opts.cwd, &args, input, budget, &manifest,
+    );
     let improved = result.improved();
     let minimized_original = run_shell(&command, &args, &opts.cwd, result.input.as_bytes())?;
     let minimized_port = run_program(&binary, &args, &opts.cwd, result.input.as_bytes())?;
-    if answers_match(
+    if outputs_match(
+        function_mode,
         &minimized_original.stdout_str(),
         minimized_original.exit_code(),
         &minimized_port.stdout_str(),
@@ -898,10 +1211,11 @@ pub fn cmd_shrink(opts: &Options, raw_unit: &str) -> Result<(bool, String), Stri
             ),
         ));
     }
-    let signature = classify_mismatch(
+    let signature = classify_output(
+        function_mode,
         &minimized_original.stdout_str(),
-        &minimized_port.stdout_str(),
         minimized_original.exit_code(),
+        &minimized_port.stdout_str(),
         minimized_port.exit_code(),
     );
     let _ = crate::audit::append_event(
@@ -1003,7 +1317,21 @@ pub fn cmd_challenge(opts: &Options, raw_unit: &str) -> Result<(bool, String), S
             cases_file.display()
         ));
     }
-    let command = opts.cmd.clone().or_else(|| manifest.original_cmd.clone());
+    let function_mode = manifest.is_function_mode();
+    let command = if let Some(cmd) = opts
+        .cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|cmd| !cmd.is_empty())
+    {
+        Some(cmd.to_string())
+    } else if let Some(cmd) = manifest.original_cmd.clone() {
+        Some(cmd)
+    } else if function_mode {
+        harness::resolve_oracle(&manifest, &opts.cwd, None).ok()
+    } else {
+        None
+    };
     if command.is_none() && provided.iter().any(|case| case.expected.is_none()) {
         return Err(format!(
             "challenge cases without \"expected\" require an original command for '{}'; record with --cmd or pass --cmd",
@@ -1037,17 +1365,19 @@ pub fn cmd_challenge(opts: &Options, raw_unit: &str) -> Result<(bool, String), S
         let (mut reference_output, mut reference_exit) = match declared_expected {
             Some(expected) => {
                 if let Some(live) = &live_original
-                    && !answers_match(
+                    && !outputs_match(
+                        function_mode,
                         expected,
                         declared_exit,
                         &live.stdout_str(),
                         live.exit_code(),
                     )
                 {
-                    let signature = classify_mismatch(
+                    let signature = classify_output(
+                        function_mode,
                         expected,
-                        &live.stdout_str(),
                         declared_exit,
+                        &live.stdout_str(),
                         live.exit_code(),
                     );
                     failures_json.push(Json::object(vec![
@@ -1105,7 +1435,13 @@ pub fn cmd_challenge(opts: &Options, raw_unit: &str) -> Result<(bool, String), S
         })?;
         let mut got = port_cap.stdout_str();
         let mut got_exit = port_cap.exit_code();
-        if answers_match(&reference_output, reference_exit, &got, got_exit) {
+        if outputs_match(
+            function_mode,
+            &reference_output,
+            reference_exit,
+            &got,
+            got_exit,
+        ) {
             matched += 1;
             outcomes.push(CaseOutcome {
                 id: raw_case.id.clone(),
@@ -1135,13 +1471,15 @@ pub fn cmd_challenge(opts: &Options, raw_unit: &str) -> Result<(bool, String), S
                 &raw_case.args,
                 &raw_case.input,
                 budget,
+                &manifest,
             );
             if shrunk.trials > 0
                 && let (Ok(src), Ok(dst)) = (
                     run_shell(cmd, &raw_case.args, &opts.cwd, shrunk.input.as_bytes()),
                     run_program(&binary, &raw_case.args, &opts.cwd, shrunk.input.as_bytes()),
                 )
-                && !answers_match(
+                && !outputs_match(
+                    function_mode,
                     &src.stdout_str(),
                     src.exit_code(),
                     &dst.stdout_str(),
@@ -1158,7 +1496,13 @@ pub fn cmd_challenge(opts: &Options, raw_unit: &str) -> Result<(bool, String), S
             }
         }
 
-        let signature = classify_mismatch(&reference_output, &got, reference_exit, got_exit);
+        let signature = classify_output(
+            function_mode,
+            &reference_output,
+            reference_exit,
+            &got,
+            got_exit,
+        );
         let mut entries: Vec<(&str, Json)> = vec![
             ("id", Json::string(&raw_case.id)),
             ("kind", Json::string("port")),
@@ -1197,11 +1541,16 @@ pub fn cmd_challenge(opts: &Options, raw_unit: &str) -> Result<(bool, String), S
             args: raw_case.args.clone(),
             signature: Some(signature),
         });
+        let stored_expected = if function_mode {
+            protocol::canonical_response(&reference_output).unwrap_or(reference_output.clone())
+        } else {
+            reference_output.clone()
+        };
         regression_cases.push(Case {
             id: raw_case.id.clone(),
             input: effective_input,
             args: raw_case.args.clone(),
-            expected: Some(reference_output),
+            expected: Some(stored_expected),
             exit_code: Some(reference_exit),
             source: Some("challenge".to_string()),
         });
@@ -1399,6 +1748,7 @@ fn copy_unit_for_mutant(src: &Path, dst: &Path) -> Result<(), String> {
 /// temporary copy of the unit and replay the recorded cases against it.
 pub fn cmd_mutate(opts: &Options, raw_unit: &str) -> Result<(bool, String), String> {
     let (paths, manifest) = load_unit(&opts.cwd, raw_unit)?;
+    let function_mode = manifest.is_function_mode();
     let cases = load_cases(&paths.cases)?;
     validate_recorded(&cases)?;
     let compiler = crate::blood::require_compiler()?;
@@ -1508,11 +1858,18 @@ pub fn cmd_mutate(opts: &Options, raw_unit: &str) -> Result<(bool, String), Stri
                                     }
                                     let got = captured.stdout_str();
                                     let got_exit = captured.exit_code();
-                                    if !answers_match(expected, expected_exit, &got, got_exit) {
-                                        let signature = classify_mismatch(
+                                    if !outputs_match(
+                                        function_mode,
+                                        expected,
+                                        expected_exit,
+                                        &got,
+                                        got_exit,
+                                    ) {
+                                        let signature = classify_output(
+                                            function_mode,
                                             expected,
-                                            &got,
                                             expected_exit,
+                                            &got,
                                             got_exit,
                                         );
                                         killed_by = Some((case.id.clone(), Some(signature), false));
@@ -1815,9 +2172,10 @@ fn differential_check(
     cases: &[Case],
     count: usize,
     seed: u64,
+    manifest: &UnitManifest,
 ) -> Result<(usize, usize, Option<String>), String> {
-    let seeds: Vec<String> = cases.iter().map(|case| case.input.clone()).collect();
-    let inputs = generate_held_out(&seeds, count, seed);
+    let function_mode = manifest.is_function_mode();
+    let inputs = generated_inputs(manifest, cases, count, seed, true);
     let mut matched = 0usize;
     let mut first_failure: Option<String> = None;
     for (idx, input) in inputs.iter().enumerate() {
@@ -1826,21 +2184,31 @@ fn differential_check(
             .map_err(|err| format!("failed to run original command: {err}"))?;
         let port = run_program(binary, case_args, cwd, input.as_bytes())
             .map_err(|err| format!("failed to run port binary: {err}"))?;
-        let same_output = original.stdout == port.stdout;
-        let same_exit = original.exit_code() == port.exit_code();
-        if same_output && same_exit {
+        if outputs_match(
+            function_mode,
+            &original.stdout_str(),
+            original.exit_code(),
+            &port.stdout_str(),
+            port.exit_code(),
+        ) {
             matched += 1;
         } else if first_failure.is_none() {
-            let signature = classify_mismatch(
+            let signature = classify_output(
+                function_mode,
                 &original.stdout_str(),
-                &port.stdout_str(),
                 original.exit_code(),
+                &port.stdout_str(),
                 port.exit_code(),
             );
             let location = signature
                 .first_diff
                 .as_ref()
-                .map(|diff| format!(" at line {} col {}", diff.line, diff.column))
+                .map(|diff| {
+                    format!(
+                        " at line {} col {}: {}",
+                        diff.line, diff.column, diff.context
+                    )
+                })
                 .unwrap_or_default();
             first_failure = Some(format!(
                 "input \"{}\" (group {} [{}]{}): original exit {} output \"{}\", port exit {} output \"{}\"",
@@ -1860,10 +2228,19 @@ fn differential_check(
 
 pub fn run_gate(opts: &Options, raw_unit: &str) -> Result<GateReport, String> {
     let (paths, manifest) = load_unit(&opts.cwd, raw_unit)?;
+    let function_mode = manifest.is_function_mode();
     let mut checks = Vec::new();
     checks.push(Check::pass(
         "manifest",
-        format!("blood-anything.json (schema {})", manifest.schema),
+        format!(
+            "blood-anything.json (schema {}, {})",
+            manifest.schema,
+            if function_mode {
+                "json-function protocol"
+            } else {
+                "stdio protocol"
+            }
+        ),
     ));
 
     let source = fs::read_to_string(&paths.source).unwrap_or_default();
@@ -1990,7 +2367,7 @@ pub fn run_gate(opts: &Options, raw_unit: &str) -> Result<GateReport, String> {
     let total = recorded.len();
     let port_binary = std::path::absolute(&paths.binary).unwrap_or_else(|_| paths.binary.clone());
     if build_ok && cases_ok {
-        match replay_cases(&port_binary, &opts.cwd, &recorded) {
+        match replay_cases(&port_binary, &opts.cwd, &recorded, function_mode) {
             Ok(report) => {
                 matched = report.matched;
                 if report.passed() {
@@ -2059,7 +2436,20 @@ pub fn run_gate(opts: &Options, raw_unit: &str) -> Result<GateReport, String> {
         checks.push(Check::skip("blood_tests", "compiler missing"));
     }
 
-    let command = opts.cmd.clone().or_else(|| manifest.original_cmd.clone());
+    let command = if let Some(cmd) = opts
+        .cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|cmd| !cmd.is_empty())
+    {
+        Some(cmd.to_string())
+    } else if let Some(cmd) = manifest.original_cmd.clone() {
+        Some(cmd)
+    } else if function_mode {
+        harness::resolve_oracle(&manifest, &opts.cwd, None).ok()
+    } else {
+        None
+    };
     let mut differential_checked = 0usize;
     let mut differential_matched = 0usize;
     let mut differential_seed: Option<u64> = None;
@@ -2068,7 +2458,15 @@ pub fn run_gate(opts: &Options, raw_unit: &str) -> Result<GateReport, String> {
             let count = opts.iterations.unwrap_or(16).min(1000);
             let seed = opts.seed.unwrap_or(0x00b1_00d5_eed0_0001);
             differential_seed = Some(seed);
-            match differential_check(command, &opts.cwd, &port_binary, &recorded, count, seed) {
+            match differential_check(
+                command,
+                &opts.cwd,
+                &port_binary,
+                &recorded,
+                count,
+                seed,
+                &manifest,
+            ) {
                 Ok((checked, matched_diff, failure)) => {
                     differential_checked = checked;
                     differential_matched = matched_diff;
@@ -2097,7 +2495,7 @@ pub fn run_gate(opts: &Options, raw_unit: &str) -> Result<GateReport, String> {
     } else {
         checks.push(Check::skip(
             "differential",
-            "no original_cmd recorded (record --cmd enables held-out checks)",
+            "no original oracle configured (record --cmd or --language/--file/--function enables held-out checks)",
         ));
     }
 
@@ -2167,16 +2565,8 @@ pub fn cmd_gate(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
 
 pub fn cmd_shadow(opts: &Options, raw_unit: &str) -> Result<(bool, String), String> {
     let (paths, manifest) = load_unit(&opts.cwd, raw_unit)?;
-    let command = opts
-        .cmd
-        .clone()
-        .or_else(|| manifest.original_cmd.clone())
-        .ok_or_else(|| {
-            format!(
-                "shadow requires an original command for '{}'; run `blood-anything record {} --cmd '<command>'` or pass --cmd",
-                manifest.unit, manifest.unit
-            )
-        })?;
+    let function_mode = manifest.is_function_mode();
+    let command = resolve_oracle_command(opts, &manifest, "shadow")?;
     let cases = load_cases(&paths.cases)?;
     validate_recorded(&cases)?;
     let binary = ensure_built(&paths, &manifest)?;
@@ -2186,7 +2576,13 @@ pub fn cmd_shadow(opts: &Options, raw_unit: &str) -> Result<(bool, String), Stri
     for case in &cases {
         let original = run_shell(&command, &case.args, &opts.cwd, case.input.as_bytes())?;
         let port = run_program(&binary, &case.args, &opts.cwd, case.input.as_bytes())?;
-        let passed = original.stdout == port.stdout && original.exit_code() == port.exit_code();
+        let passed = outputs_match(
+            function_mode,
+            &original.stdout_str(),
+            original.exit_code(),
+            &port.stdout_str(),
+            port.exit_code(),
+        );
         if passed {
             matched += 1;
         }
@@ -2202,10 +2598,11 @@ pub fn cmd_shadow(opts: &Options, raw_unit: &str) -> Result<(bool, String), Stri
             ("port_exit_code", Json::Int(i64::from(port.exit_code()))),
         ];
         if !passed {
-            let signature = classify_mismatch(
+            let signature = classify_output(
+                function_mode,
                 &original.stdout_str(),
-                &port.stdout_str(),
                 original.exit_code(),
+                &port.stdout_str(),
                 port.exit_code(),
             );
             entries.push(("mismatch", signature_json(&signature)));
@@ -2283,16 +2680,8 @@ pub fn cmd_shadow(opts: &Options, raw_unit: &str) -> Result<(bool, String), Stri
 
 pub fn cmd_fuzz(opts: &Options, raw_unit: &str) -> Result<(bool, String), String> {
     let (paths, manifest) = load_unit(&opts.cwd, raw_unit)?;
-    let command = opts
-        .cmd
-        .clone()
-        .or_else(|| manifest.original_cmd.clone())
-        .ok_or_else(|| {
-            format!(
-                "fuzz requires an original command for '{}'; run `blood-anything record {} --cmd '<command>'` or pass --cmd",
-                manifest.unit, manifest.unit
-            )
-        })?;
+    let function_mode = manifest.is_function_mode();
+    let command = resolve_oracle_command(opts, &manifest, "fuzz")?;
     let cases = load_cases(&paths.cases)?;
     if cases.is_empty() {
         return Err(format!(
@@ -2303,8 +2692,7 @@ pub fn cmd_fuzz(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
     let binary = ensure_built(&paths, &manifest)?;
     let count = opts.iterations.unwrap_or(50).min(10_000);
     let seed = opts.seed.unwrap_or(1);
-    let seeds: Vec<String> = cases.iter().map(|case| case.input.clone()).collect();
-    let inputs = generate_inputs(&seeds, count, seed);
+    let inputs = generated_inputs(&manifest, &cases, count, seed, false);
 
     let mut failures = Vec::new();
     let mut regression_cases: Vec<Case> = Vec::new();
@@ -2313,7 +2701,8 @@ pub fn cmd_fuzz(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
         let case_args = &cases[idx % cases.len()].args;
         let mut original = run_shell(&command, case_args, &opts.cwd, input.as_bytes())?;
         let mut port = run_program(&binary, case_args, &opts.cwd, input.as_bytes())?;
-        if answers_match(
+        if outputs_match(
+            function_mode,
             &original.stdout_str(),
             original.exit_code(),
             &port.stdout_str(),
@@ -2326,14 +2715,16 @@ pub fn cmd_fuzz(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
             let mut shrink_budget_exhausted = false;
             if opts.shrink && failures.len() < MAX_SHRUNK_FAILURES {
                 let budget = opts.budget.unwrap_or(32);
-                let shrunk =
-                    shrink_mismatch_input(&command, &binary, &opts.cwd, case_args, input, budget);
+                let shrunk = shrink_mismatch_input(
+                    &command, &binary, &opts.cwd, case_args, input, budget, &manifest,
+                );
                 if shrunk.trials > 0
                     && let (Ok(src), Ok(dst)) = (
                         run_shell(&command, case_args, &opts.cwd, shrunk.input.as_bytes()),
                         run_program(&binary, case_args, &opts.cwd, shrunk.input.as_bytes()),
                     )
-                    && !answers_match(
+                    && !outputs_match(
+                        function_mode,
                         &src.stdout_str(),
                         src.exit_code(),
                         &dst.stdout_str(),
@@ -2347,10 +2738,11 @@ pub fn cmd_fuzz(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
                     shrink_budget_exhausted = shrunk.budget_exhausted;
                 }
             }
-            let signature = classify_mismatch(
+            let signature = classify_output(
+                function_mode,
                 &original.stdout_str(),
-                &port.stdout_str(),
                 original.exit_code(),
+                &port.stdout_str(),
                 port.exit_code(),
             );
             let mut entries = vec![
@@ -2396,11 +2788,17 @@ pub fn cmd_fuzz(opts: &Options, raw_unit: &str) -> Result<(bool, String), String
             }
             failures.push(Json::object(entries));
             if opts.keep {
+                let expected = if function_mode {
+                    protocol::canonical_response(&original.stdout_str())
+                        .unwrap_or_else(|_| original.stdout_str())
+                } else {
+                    original.stdout_str()
+                };
                 regression_cases.push(Case {
                     id: format!("fuzz-{seed}-{idx}"),
                     input: effective_input,
                     args: case_args.clone(),
-                    expected: Some(original.stdout_str()),
+                    expected: Some(expected),
                     exit_code: Some(original.exit_code()),
                     source: Some("fuzz".to_string()),
                 });
@@ -3385,6 +3783,131 @@ mod tests {
             .unwrap();
         assert_eq!(recording.status, CheckStatus::Fail);
         assert!(recording.detail.contains("tampered"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn function_mode_bridge_records_canonical_manifest_and_cases() {
+        if crate::lang::find("python")
+            .and_then(crate::lang::runtime_executable)
+            .is_none()
+        {
+            eprintln!("skipping: python not installed");
+            return;
+        }
+        let dir = temp_dir("fn-bridge");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        write(&dir.join("src/ping.py"), "def ping():\n    return 'pong'\n");
+        let base = Options::for_cwd(dir.to_str().unwrap());
+        let bridge_opts = Options {
+            language: Some("python".to_string()),
+            source_file: Some(PathBuf::from("src/ping.py")),
+            function: Some("ping".to_string()),
+            protocol: Some("json-function".to_string()),
+            arity: Some(0),
+            ..base
+        };
+        let out = cmd_bridge(&bridge_opts, "fn-ping").unwrap();
+        assert!(out.contains("json-function"));
+        let manifest = UnitManifest::load(&dir.join("blood/fn-ping")).unwrap();
+        assert!(manifest.is_function_mode());
+        assert_eq!(manifest.language.as_deref(), Some("python"));
+        assert_eq!(manifest.function.as_deref(), Some("ping"));
+        assert_eq!(manifest.arity, Some(0));
+        assert_eq!(manifest.original_file.as_deref(), Some("src/ping.py"));
+        let source = fs::read_to_string(dir.join("blood/fn-ping/src/port.blood")).unwrap();
+        assert!(source.contains("pub fn port_ping"));
+        assert!(source.contains("response_ok"));
+        assert!(source.contains("std.json.Value.parse"));
+
+        cmd_record(&bridge_opts, "fn-ping").unwrap();
+        let manifest = UnitManifest::load(&dir.join("blood/fn-ping")).unwrap();
+        assert!(
+            manifest
+                .original_cmd
+                .as_deref()
+                .is_some_and(|cmd| cmd.contains("driver.py"))
+        );
+        let cases = load_cases(&dir.join("blood/fn-ping/cases/cases.jsonl")).unwrap();
+        assert!(!cases.is_empty());
+        for case in &cases {
+            assert_eq!(case.input, r#"{"fn":"ping","args":[]}"#);
+            let expected = case.expected.as_deref().unwrap();
+            let response = crate::json::parse(expected).unwrap();
+            assert_eq!(response.get_bool("ok"), Some(true));
+            assert_eq!(response.get("value").and_then(Json::as_str), Some("pong"));
+            assert_eq!(response.get_str("stdout"), Some(""));
+            assert_eq!(response.get_str("stderr"), Some(""));
+            assert_eq!(case.exit_code, Some(0));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn function_mode_gate_shadow_fuzz_drift_and_confidence_work_end_to_end() {
+        if find_compiler().is_none()
+            || crate::lang::find("python")
+                .and_then(crate::lang::runtime_executable)
+                .is_none()
+        {
+            eprintln!("skipping: blood compiler or python not installed");
+            return;
+        }
+        let dir = temp_dir("fn-e2e");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        write(&dir.join("src/ping.py"), "def ping():\n    return 'pong'\n");
+        let base = Options::for_cwd(dir.to_str().unwrap());
+        let setup = Options {
+            language: Some("python".to_string()),
+            source_file: Some(PathBuf::from("src/ping.py")),
+            function: Some("ping".to_string()),
+            protocol: Some("json-function".to_string()),
+            arity: Some(0),
+            ..base.clone()
+        };
+        cmd_bridge(&setup, "fn-ping").unwrap();
+        cmd_record(&setup, "fn-ping").unwrap();
+        let source_path = dir.join("blood/fn-ping/src/port.blood");
+        let template = fs::read_to_string(&source_path).unwrap();
+        let stub = "let arg0 = args.at(0) ?? std.json.Value.Null\n    response_ok(arg0)";
+        let ported = "response_ok(std.json.Value.Str { value: \"pong\" })";
+        assert!(template.contains(stub));
+        write(&source_path, &template.replace(stub, ported));
+
+        let gate = run_gate(&base, "fn-ping").unwrap();
+        assert!(gate.passed(), "function gate failed: {}", gate.to_json());
+        for name in ["replay", "differential", "blood_tests", "literals"] {
+            let check = gate.checks.iter().find(|check| check.name == name).unwrap();
+            assert_eq!(check.status, CheckStatus::Pass, "{name}: {}", check.detail);
+        }
+        let (canary_ok, canary) = cmd_canary(&base, "fn-ping").unwrap();
+        assert!(canary_ok, "{canary}");
+        let (shadow_ok, shadow) = cmd_shadow(&base, "fn-ping").unwrap();
+        assert!(shadow_ok, "{shadow}");
+        let fuzz_opts = Options {
+            iterations: Some(4),
+            seed: Some(7),
+            shrink: true,
+            ..base.clone()
+        };
+        let (fuzz_ok, fuzz) = cmd_fuzz(&fuzz_opts, "fn-ping").unwrap();
+        assert!(fuzz_ok, "{fuzz}");
+        let (drift_ok, drift) = crate::extras::cmd_drift(&base, "fn-ping").unwrap();
+        assert!(drift_ok, "{drift}");
+        let confidence = crate::extras::cmd_confidence(&base, "fn-ping").unwrap();
+        assert!(confidence.contains("confidence 'fn-ping'"));
+        assert!(confidence.contains("original_cmd  : yes"));
+        assert!(confidence.contains("gate receipt  : current (passed: yes)"));
+
+        write(
+            &source_path,
+            &template.replace(stub, "response_ok(std.json.Value.Str { value: \"pang\" })"),
+        );
+        let (diff_ok, diff) = cmd_diff(&base, "fn-ping").unwrap();
+        assert!(!diff_ok, "{diff}");
+        assert!(diff.contains("FAIL"));
+        let gate = run_gate(&base, "fn-ping").unwrap();
+        assert!(!gate.passed());
         let _ = fs::remove_dir_all(&dir);
     }
 

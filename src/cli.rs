@@ -3,8 +3,15 @@ use std::path::PathBuf;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub const HELP_TEXT: &str = "\
-blood-anything — Rewrite TS/JS, Python, C, Go, Ruby, Java, Kotlin, PHP, C#, Swift,
-Rust or PowerShell apps in Blood lang, one verified piece at a time.
+blood-anything — Rewrite apps in 57 languages (Python, JS/TS, Ruby, PHP, Perl,
+Go, Java, C/C++, Rust, C#, Swift, Kotlin, Lua, R, Elixir, Haskell and more) into
+Blood lang, one verified piece at a time.
+
+Two verification modes are supported:
+  * stdio         legacy shell command (stdin -> stdout), compared byte-for-byte
+  * json-function exact function calls: {\"fn\":\"name\",\"args\":[...]} on stdin and
+                  canonical {ok,value|error,stdout,stderr} JSON on stdout, with
+                  type-preserving markers for NaN/-0/float/int/tuple/set/etc.
 
 Uses the real Blood compiler (`blood` 0.0.19+) for build, check and test, and
 replays recorded inputs against the compiled Blood port.
@@ -12,6 +19,7 @@ replays recorded inputs against the compiled Blood port.
 Usage: blood-anything <COMMAND> [OPTIONS]
 
 Commands:
+  languages    List supported languages, extensions, runtimes and harness support
   analyze      1. Map a repository and write a ranked, dependency-aware Blood plan
   worth-it     Profile a workload and estimate whether porting to Blood is worth it
   profile      Profile a Node.js or Python workload and show the hottest functions
@@ -49,7 +57,12 @@ Options:
   --json              Emit machine-readable JSON
   --cwd <dir>         Target workspace directory (default: .)
   --force             Overwrite existing scaffolded files
-  --cmd <command>     Original program command (reads stdin, writes stdout)
+  --cmd <command>     Original program command (stdio) or JSON-function wrapper
+  --language <lang>   Source language id/alias/extension (e.g. python, ts, rust)
+  --file <path>       Original source file for a function port
+  --function <name>   Exported function to port and verify (enables json-function)
+  --protocol <mode>   auto, stdio (default) or json-function
+  --arity <n>         Argument count for generated function cases (auto-detected when omitted)
   --cases <file>      JSONL case file for record or challenge
   --effects <list>    Comma-separated suggested effects for bridge
   --iterations <n>    Iterations for bench (default 20), fuzz (default 50), or worth-it (default 5)
@@ -98,6 +111,11 @@ pub struct Options {
     pub shrink: bool,
     pub input: Option<String>,
     pub budget: Option<usize>,
+    pub language: Option<String>,
+    pub source_file: Option<PathBuf>,
+    pub function: Option<String>,
+    pub protocol: Option<String>,
+    pub arity: Option<usize>,
 }
 
 impl Default for Options {
@@ -125,6 +143,11 @@ impl Default for Options {
             shrink: false,
             input: None,
             budget: None,
+            language: None,
+            source_file: None,
+            function: None,
+            protocol: None,
+            arity: None,
         }
     }
 }
@@ -265,6 +288,35 @@ pub fn parse_args(args: Vec<String>) -> Result<ParsedArgs, String> {
                 "cwd" => {
                     options.cwd = PathBuf::from(take_value(name)?);
                 }
+                "language" => {
+                    options.language = Some(take_value(name)?);
+                }
+                "file" => {
+                    options.source_file = Some(PathBuf::from(take_value(name)?));
+                }
+                "function" => {
+                    options.function = Some(take_value(name)?);
+                }
+                "protocol" => {
+                    let raw = take_value(name)?;
+                    let normalized = raw.trim().to_ascii_lowercase();
+                    if !matches!(normalized.as_str(), "auto" | "stdio" | "json-function") {
+                        return Err(format!(
+                            "invalid --protocol '{raw}' (expected auto, stdio or json-function)"
+                        ));
+                    }
+                    options.protocol = Some(normalized);
+                }
+                "arity" => {
+                    let raw = take_value(name)?;
+                    let parsed = raw
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid value for --arity: '{raw}'"))?;
+                    if parsed > 64 {
+                        return Err("--arity must be 64 or less".to_string());
+                    }
+                    options.arity = Some(parsed);
+                }
                 "cases" => {
                     options.cases_file = Some(PathBuf::from(take_value(name)?));
                 }
@@ -390,6 +442,42 @@ fn validate_options(parsed: &ParsedArgs) -> Result<(), String> {
                 "shrink",
             ],
         )?;
+    }
+    let unit_commands = [
+        "bridge",
+        "record",
+        "build",
+        "diff",
+        "canary",
+        "mutate",
+        "challenge",
+        "shrink",
+        "drift",
+        "shadow",
+        "fuzz",
+        "bench",
+        "confidence",
+        "coverage",
+        "obligations",
+        "gate",
+        "report",
+        "package",
+        "demo",
+    ];
+    if opts.language.is_some() {
+        allowed("language", &unit_commands)?;
+    }
+    if opts.source_file.is_some() {
+        allowed("file", &["bridge", "record", "demo"])?;
+    }
+    if opts.function.is_some() {
+        allowed("function", &["bridge", "record", "demo"])?;
+    }
+    if opts.protocol.is_some() {
+        allowed("protocol", &["bridge", "record", "demo"])?;
+    }
+    if opts.arity.is_some() {
+        allowed("arity", &["bridge", "record", "demo"])?;
     }
     if opts.iterations.is_some() {
         allowed("iterations", &["bench", "fuzz", "gate", "worth-it"])?;
@@ -584,6 +672,41 @@ mod tests {
                 "greet".to_string(),
                 "--limit".to_string(),
                 "2".to_string(),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_function_port_flags() {
+        let parsed = parse_args(vec![
+            "blood-anything".to_string(),
+            "bridge".to_string(),
+            "adder".to_string(),
+            "--language".to_string(),
+            "python".to_string(),
+            "--file".to_string(),
+            "sample.py".to_string(),
+            "--function".to_string(),
+            "add".to_string(),
+            "--arity".to_string(),
+            "2".to_string(),
+            "--protocol".to_string(),
+            "json-function".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.options.language.as_deref(), Some("python"));
+        assert_eq!(parsed.options.source_file, Some(PathBuf::from("sample.py")));
+        assert_eq!(parsed.options.function.as_deref(), Some("add"));
+        assert_eq!(parsed.options.arity, Some(2));
+        assert_eq!(parsed.options.protocol.as_deref(), Some("json-function"));
+        assert!(
+            parse_args(vec![
+                "blood-anything".to_string(),
+                "bridge".to_string(),
+                "x".to_string(),
+                "--protocol".to_string(),
+                "bogus".to_string(),
             ])
             .is_err()
         );

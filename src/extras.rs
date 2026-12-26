@@ -12,10 +12,12 @@ use crate::cases::{Case, load_cases, write_cases};
 use crate::cli::{Options, VERSION};
 use crate::diagnostics::{classify_mismatch, find_hardcoded_outputs};
 use crate::fs_util::{find_in_path, tool_version};
+use crate::harness;
 use crate::json::Json;
 use crate::mutate::plan_mutations;
 use crate::process::run_shell;
 use crate::profile::try_profile;
+use crate::protocol;
 use crate::provenance::{
     IntegrityStatus, cases_digest, check_integrity, current_verifier_sha256, file_sha256,
     gate_receipt_status, write_recording_meta,
@@ -531,16 +533,24 @@ fn f64_from_usize(value: usize) -> f64 {
 /// Re-run the original command on every recorded case and report any drift.
 pub fn cmd_drift(opts: &Options, raw_unit: &str) -> Result<(bool, String), String> {
     let (paths, manifest) = load_unit(&opts.cwd, raw_unit)?;
-    let cmd = opts
+    let function_mode = manifest.is_function_mode();
+    let cmd = if let Some(cmd) = opts
         .cmd
         .as_deref()
-        .or(manifest.original_cmd.as_deref())
-        .ok_or_else(|| {
+        .map(str::trim)
+        .filter(|cmd| !cmd.is_empty())
+    {
+        cmd.to_string()
+    } else if function_mode {
+        harness::resolve_oracle(&manifest, &opts.cwd, None)?
+    } else {
+        manifest.original_cmd.clone().ok_or_else(|| {
             format!(
                 "unit '{}' has no recorded original_cmd; pass --cmd '<original command>'",
                 manifest.unit
             )
-        })?;
+        })?
+    };
     let cases = load_cases(&paths.cases)?;
     if cases.is_empty() {
         return Err(format!("unit '{}' has no recorded cases", manifest.unit));
@@ -558,15 +568,26 @@ pub fn cmd_drift(opts: &Options, raw_unit: &str) -> Result<(bool, String), Strin
     for case in &cases {
         let recorded = case.expected_output()?;
         let recorded_code = case.exit_code.unwrap_or(0);
-        let actual = run_shell(cmd, &case.args, &opts.cwd, case.input.as_bytes())
+        let actual = run_shell(&cmd, &case.args, &opts.cwd, case.input.as_bytes())
             .map_err(|err| format!("failed to run original command for '{}': {err}", case.id))?;
         let actual_out = actual.stdout_str();
         let actual_code = actual.exit_code();
-        if actual_out != recorded || actual_code != recorded_code {
+        let same = actual_code == recorded_code
+            && if function_mode {
+                protocol::responses_match(recorded, &actual_out)
+            } else {
+                actual_out == recorded
+            };
+        if !same {
+            let current = if function_mode {
+                protocol::canonical_response(&actual_out).unwrap_or(actual_out)
+            } else {
+                actual_out
+            };
             drifted.push((
                 case.id.clone(),
                 recorded.to_string(),
-                actual_out,
+                current,
                 recorded_code,
                 actual_code,
             ));
@@ -666,16 +687,67 @@ pub fn cmd_confidence(opts: &Options, raw_unit: &str) -> Result<String, String> 
         Vec::new()
     };
 
-    let has_empty = cases.iter().any(|c| c.input.is_empty());
-    let has_unicode = cases.iter().any(|c| !c.input.is_ascii());
-    let has_multiline = cases.iter().any(|c| c.input.contains('\n'));
-    let has_whitespace = cases
-        .iter()
-        .any(|c| !c.input.is_empty() && c.input.trim().is_empty());
-    let has_error = cases
-        .iter()
-        .any(|c| c.exit_code.is_some_and(|code| code != 0));
-    let has_large = cases.iter().any(|c| c.input.len() >= 1024);
+    let function_mode = manifest.is_function_mode();
+    let mut has_empty = false;
+    let mut has_unicode = false;
+    let mut has_multiline = false;
+    let mut has_whitespace = false;
+    let mut has_error = false;
+    let mut has_large = false;
+    for case in &cases {
+        if function_mode {
+            let parsed = protocol::parse_request(&case.input, None).ok();
+            let args = parsed
+                .as_ref()
+                .map(|(_, args)| args.as_slice())
+                .unwrap_or(&[]);
+            let args_text = Json::Array(args.to_vec()).to_compact_string();
+            if parsed.as_ref().is_none_or(|(_, args)| args.is_empty())
+                || args.iter().any(json_has_empty)
+            {
+                has_empty = true;
+            }
+            if args.iter().any(json_has_unicode) {
+                has_unicode = true;
+            }
+            if args.iter().any(json_has_multiline) {
+                has_multiline = true;
+            }
+            if args.iter().any(json_has_whitespace) {
+                has_whitespace = true;
+            }
+            if case.expected.as_deref().is_some_and(|expected| {
+                crate::json::parse(expected)
+                    .ok()
+                    .and_then(|value| value.get("ok").and_then(Json::as_bool))
+                    == Some(false)
+            }) {
+                has_error = true;
+            }
+            if args_text.len() >= 1024 || args.iter().any(json_is_large) {
+                has_large = true;
+            }
+            continue;
+        }
+        if case.input.is_empty() {
+            has_empty = true;
+        }
+        if !case.input.is_ascii() {
+            has_unicode = true;
+        }
+        if case.input.contains('\n') {
+            has_multiline = true;
+        }
+        if !case.input.is_empty() && case.input.trim().is_empty() {
+            has_whitespace = true;
+        }
+        if case.exit_code.is_some_and(|code| code != 0) {
+            has_error = true;
+        }
+        if case.input.len() >= 1024 {
+            has_large = true;
+        }
+    }
     let has_original_cmd = manifest.original_cmd.is_some();
     let has_binary = paths.binary.exists();
     let has_report = paths.dir.join("REPORT.md").exists();
@@ -829,6 +901,49 @@ pub fn cmd_confidence(opts: &Options, raw_unit: &str) -> Result<String, String> 
     Ok(out)
 }
 
+fn json_has_empty(value: &Json) -> bool {
+    match value {
+        Json::Null => true,
+        Json::Str(text) => text.is_empty(),
+        Json::Array(items) => items.is_empty() || items.iter().any(json_has_empty),
+        Json::Object(entries) => entries.iter().any(|(_, item)| json_has_empty(item)),
+        _ => false,
+    }
+}
+
+fn json_has_unicode(value: &Json) -> bool {
+    match value {
+        Json::Str(text) => !text.is_ascii(),
+        Json::Array(items) => items.iter().any(json_has_unicode),
+        Json::Object(entries) => entries
+            .iter()
+            .any(|(key, item)| !key.is_ascii() || json_has_unicode(item)),
+        _ => false,
+    }
+}
+
+fn json_has_multiline(value: &Json) -> bool {
+    match value {
+        Json::Str(text) => text.contains('\n'),
+        Json::Array(items) => items.iter().any(json_has_multiline),
+        Json::Object(entries) => entries.iter().any(|(_, item)| json_has_multiline(item)),
+        _ => false,
+    }
+}
+
+fn json_has_whitespace(value: &Json) -> bool {
+    match value {
+        Json::Str(text) => !text.is_empty() && text.trim().is_empty(),
+        Json::Array(items) => items.iter().any(json_has_whitespace),
+        Json::Object(entries) => entries.iter().any(|(_, item)| json_has_whitespace(item)),
+        _ => false,
+    }
+}
+
+fn json_is_large(value: &Json) -> bool {
+    value.to_compact_string().len() >= 1024
+}
+
 fn yn(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
@@ -927,7 +1042,16 @@ pub fn cmd_obligations(opts: &Options) -> Result<(bool, String), String> {
             }
         }
         if manifest.original_cmd.is_none() {
-            blockers.push("no original_cmd recorded".to_string());
+            if manifest.is_function_mode() {
+                if harness::resolve_oracle(manifest, &opts.cwd, None).is_err() {
+                    blockers.push(
+                        "no original oracle configured (record with --cmd or --language/--file/--function)"
+                            .to_string(),
+                    );
+                }
+            } else {
+                blockers.push("no original_cmd recorded".to_string());
+            }
         }
         if !dir.join(&manifest.binary).exists() {
             blockers.push("binary not built".to_string());

@@ -30,7 +30,7 @@ Scaffolds real <code>package.blood</code> units with <code>needs</code>/<code>fa
 <a href="#why-blood">Why Blood</a>
 </td>
 <td width="33%" valign="top">
-<b>25-tool MCP server</b><br>
+<b>26-tool MCP server</b><br>
 Connect Claude Code, Codex, or any MCP client over stdio JSON-RPC 2.0 with <code>blood-anything setup --write</code>.<br>
 <a href="#mcp-server">MCP setup</a>
 </td>
@@ -174,6 +174,45 @@ blood-anything verifier
 
 **What a pass means.** `diff` compares exact stdout and exit codes against `cases/cases.jsonl`, groups mismatches by cause with stable IDs, and reports the first differing line/column. `canary` calibrates the replay comparator, `mutate` compiles one small operator mutant at a time and checks that recorded cases kill it, and `challenge` tests extra cases against both original and port without rebasing the recording (`--keep` appends regressions). `fuzz --shrink` and `shrink` minimize failing stdin with bounded delta debugging. `gate` enforces manifest validity, zero `unsafe`, balanced delimiters, recording provenance (`recorded-from.json`), anti-hardcoding literal checks, real `blood check` / `blood build` / `blood test`, recorded replay, and held-out fresh differential inputs when `original_cmd` is set. Run `confidence <unit>` to see what edge cases (unicode, multiline, empty, whitespace, large payloads, error paths) and checks were **not** covered yet.
 
+## Porting a single function (exact `json-function` protocol)
+
+For library functions, you do not need a stdin/stdout wrapper at all. Point `blood-anything` at the original source file and exported function name. It speaks a small JSON protocol (`{"fn":"name","args":[...]}` on stdin, `{ok,value|error,stdout,stderr}` on stdout) that mirrors rust-anything's function harness and preserves types that plain JSON loses (`NaN`, `Infinity`, `-0`, `1.0` vs `1`, big ints, `undefined`, symbols, bytes, tuples, sets, non-string-keyed maps, errors, and captured stdout/stderr).
+
+```sh
+# List all 57 supported languages, runtimes, extensions and harness status
+blood-anything languages
+
+# 1. Scaffold a function unit (language can be inferred from --file)
+blood-anything bridge math-ops --language python --file src/math_ops.py --function add
+
+# 2. Record from the original with a built-in native harness driver.
+#    Edge cases cover zero/one/negative/null/true/false/empty/unicode/multiline,
+#    big ints, floats, NaN/Infinity/-0, bytes, tuples, sets, maps, arrays,
+#    objects, and wrong arity. --cmd '<wrapper>' overrides the oracle.
+blood-anything record math-ops
+
+# 3. Implement port_add in blood/math-ops/src/port.blood, returning
+#    response_ok(value) or response_err("ErrorType", "message").
+blood-anything diff math-ops
+blood-anything gate math-ops
+```
+
+Built-in native drivers exist for **Python, JavaScript, TypeScript, Ruby, PHP, and Perl** (the runtime is probed automatically; `blood-anything doctor` shows availability). Every other supported language can use the same protocol by supplying a JSON-function wrapper command with `--cmd`, or by recording expected responses in a cases file. The comparator checks the full response envelope: value types and values, object key sets (ignoring key order), array order, error class and message, captured stdout/stderr, `NaN`/`-0`/`undefined`, marker distinctions, and exit codes. `diff`, `canary`, `mutate`, `challenge`, `shrink`, `drift`, `shadow`, `fuzz`, held-out differential checks in `gate`, and `confidence` all use the same comparator in function mode.
+
+```text
+# Manifest fields added for function ports (optional, schema 1 stays compatible)
+{
+  "unit": "math-ops",
+  "protocol": "json-function",
+  "language": "python",
+  "original_file": "src/math_ops.py",
+  "function": "add",
+  "arity": 2
+}
+```
+
+Legacy byte-exact stdin/stdout units (`--cmd "node original.mjs"` without `--function`) are unchanged.
+
 ## Where should I start?
 
 | Your question | First step |
@@ -228,7 +267,7 @@ test "pagination never loses rows" (seed: u64, mut random: std.Tape) {
 
 `analyze` scans and ranks source files across:
 
-TypeScript / JavaScript · Python · C · Go · Ruby · Java · Kotlin · PHP · C# · Swift · Rust · PowerShell
+TypeScript / JavaScript · Python · Java · C · C++ · C# · Go · Rust · Kotlin · Ruby · PHP · Perl · Swift · PowerShell · Lua · R · Julia · Dart · Scala · Elixir · Erlang · Haskell · Clojure · OCaml · F#, Zig, Nim, Groovy, Objective-C, Shell, SQL, Fortran, COBOL, Crystal, D, Pascal, MATLAB, Scheme, Common Lisp, Prolog, Ada, Assembly, Tcl, AWK, Solidity, Gleam, Elm, Visual Basic, Verilog, VHDL, Haxe, Vala, Cython, GDScript, Clarion and Blood itself — run `blood-anything languages` for the full registry with extensions, runtimes and harness support.
 
 ## Commands
 
@@ -240,8 +279,9 @@ TypeScript / JavaScript · Python · C · Go · Ruby · Java · Kotlin · PHP ·
 | `analyze <path>` | Scan files, count lines by language, infer `Pure`/`Fs`/`Net`/`Console`/`Error` effects, order by internal dependencies, flag risks with `file:line`, and rank candidates. |
 | `worth-it [path] --cmd <cmd>` | Time a workload, profile Node.js/Python when possible, and estimate whether porting to Blood is worth it (`--target <x>`, `--iterations <n>`). |
 | `profile [path] --cmd <cmd>` | Run V8 CPU profiler (`node`) or `cProfile` (`python`), list hottest functions with locations, and compute the Amdahl ceiling. |
-| `bridge <unit>` | Scaffold `blood/<unit>/` with `package.blood`, `blood-anything.json`, `src/port.blood`, and `cases/`. |
-| `record <unit> [--cases <file>] --cmd <cmd>` | Write `cases/cases.jsonl`, capture stdout + exit code from the original, and merge a deterministic edge-case suite (`--no-edge-cases` disables; `--cmd` alone works). Writes `recorded-from.json` provenance. |
+| `languages` | List supported source languages, extensions, aliases, package registries, runtimes and native/wrapper harness support (`--json` for the full registry). |
+| `bridge <unit>` | Scaffold `blood/<unit>/` with `package.blood`, `blood-anything.json`, `src/port.blood`, and `cases/`. Add `--language <lang> --file <path> --function <name>` for a `json-function` port (`--protocol`, `--arity` optional). |
+| `record <unit> [--cases <file>] [--cmd <cmd>]` | Write `cases/cases.jsonl`, capture stdout + exit code from the original, and merge a deterministic edge-case suite (`--no-edge-cases` disables; `--cmd` alone works). Function units can omit `--cmd` to use the built-in language harness, and function responses are canonicalized by the protocol comparator. Writes `recorded-from.json` provenance. |
 | `cases <unit>` | Summarize recorded cases; `--stats` shows input/output shapes and sources, `--minimize [--write]` detects/dedupes exact duplicate `(input, args)` while keeping conflicting outputs visible. |
 | `build <unit>` | Run real `blood build <entry> -o <binary>` and record compiler version + source SHA-256 in `target/build.json`. |
 | `diff <unit>` | Replay recorded cases against the compiled Blood binary; exact stdout and exit code match, mismatches grouped by cause with first-diff location (`--all` lists every failure). Writes `.blood-anything/last-diff.json`. |
@@ -261,7 +301,7 @@ TypeScript / JavaScript · Python · C · Go · Ruby · Java · Kotlin · PHP ·
 | `report <unit>` | Run `gate`, write `blood/<unit>/REPORT.md`, and optionally emit JUnit XML with `--junit <file>`. |
 | `package <unit>` | Create `blood/<unit>/dist/<unit>/` with binary, README, and SHA-256 checksums. Never publishes. |
 | `map` | List scaffolded units under `blood/` with case counts and build state. |
-| `doctor` | Report Blood compiler, Clang, and local runtime status. |
+| `doctor` | Report Blood compiler, Clang, local runtimes, and native `json-function` harness availability. |
 | `verifier` | Show tool version, executable SHA-256, Blood compiler fingerprint, and local runtime paths/hashes used for gate receipt staleness. |
 | `rules` | Print Blood port rules (zero `unsafe`, explicit effects, pure leaves first, honest verification). |
 | `setup [--write]` | Print or merge the MCP client config into `.mcp.json`. |
@@ -270,7 +310,7 @@ TypeScript / JavaScript · Python · C · Go · Ruby · Java · Kotlin · PHP ·
 | `mcp` | Serve workflow tools over stdio using MCP JSON-RPC 2.0. |
 
 Common flags: `--json`, `--cwd <dir>`, `-h`/`--help`, `-V`/`--version`.
-Command flags: `--all` (diff), `--no-edge-cases` (record), `--keep`/`--shrink`/`--budget` (fuzz, challenge), `--limit`/`--strict` (mutate), `--input`/`--budget`/`--cmd` (shrink), `--junit` (report), `--write` (cases --minimize or setup), `--stats`/`--minimize` (cases), `--iterations`/`--seed`/`--target`/`--cmd`/`--check`.
+Command flags: `--language`/`--file`/`--function`/`--protocol`/`--arity` (bridge, record, demo), `--all` (diff), `--no-edge-cases` (record), `--keep`/`--shrink`/`--budget` (fuzz, challenge), `--limit`/`--strict` (mutate), `--input`/`--budget`/`--cmd` (shrink), `--junit` (report), `--write` (cases --minimize or setup), `--stats`/`--minimize` (cases), `--iterations`/`--seed`/`--target`/`--cmd`/`--check`.
 
 </details>
 
@@ -280,7 +320,7 @@ Command flags: `--all` (diff), `--no-edge-cases` (record), `--keep`/`--shrink`/`
 blood/<unit>/
 ├── package.blood              # real Blood package manifest (entry <pkg>.main)
 ├── blood-anything.json        # workflow manifest (schema 1)
-├── src/port.blood             # Blood source; <pkg>.port reads stdin -> stdout
+├── src/port.blood             # Blood source; stdio adapter or json-function handler
 ├── cases/cases.jsonl          # recorded inputs, expected stdout, exit code, source tag
 ├── recorded-from.json         # recording provenance: case digest + source tree fingerprint
 ├── .blood-anything/           # local receipts: last-gate.json, last-diff.json
@@ -306,7 +346,7 @@ Workspace audit trail: `blood/audit.jsonl` (append-only JSONL written by workflo
 | `blood_build` | `blood build <entry> -o <binary>` succeeds and produces the binary. |
 | `replay` | Every recorded case matches compiled stdout and exit code. |
 | `blood_tests` | If tests exist, `blood test` passes (skipped when none exist). |
-| `differential` | When `original_cmd` is set, held-out fresh mutations/perturbations match the original (skipped otherwise). |
+| `differential` | When an oracle is available (`original_cmd` or resolved language harness), held-out fresh inputs match the original using the active protocol comparator (skipped otherwise). |
 
 A missing compiler is a hard failure for build checks — there is no simulated or fake pass mode. `gate` writes a JSON receipt to `.blood-anything/last-gate.json` including source/case digests and the verifier executable SHA-256 (`verifier_sha256`); changing the verifier binary, compiler inputs, source, or cases makes the receipt stale, and `confidence`/`obligations` treat a missing, stale, or failed receipt as a blocker.
 
@@ -314,7 +354,7 @@ A missing compiler is a hard failure for build checks — there is no simulated 
 
 `blood-anything mcp` speaks MCP over stdio and exposes:
 
-`blood_doctor` · `blood_analyze` · `blood_worth_it` · `blood_profile` · `blood_verifier` · `blood_bridge` · `blood_record` · `blood_cases` · `blood_build` · `blood_diff` · `blood_canary` · `blood_mutate` · `blood_challenge` · `blood_shrink` · `blood_drift` · `blood_shadow` · `blood_fuzz` · `blood_bench` · `blood_confidence` · `blood_obligations` · `blood_gate` · `blood_report` · `blood_map` · `blood_log` · `blood_selftest`
+`blood_languages` · `blood_doctor` · `blood_analyze` · `blood_worth_it` · `blood_profile` · `blood_verifier` · `blood_bridge` · `blood_record` · `blood_cases` · `blood_build` · `blood_diff` · `blood_canary` · `blood_mutate` · `blood_challenge` · `blood_shrink` · `blood_drift` · `blood_shadow` · `blood_fuzz` · `blood_bench` · `blood_confidence` · `blood_obligations` · `blood_gate` · `blood_report` · `blood_map` · `blood_log` · `blood_selftest`
 
 Run `blood-anything setup --write` to merge the server entry into `.mcp.json`.
 

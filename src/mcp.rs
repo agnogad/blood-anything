@@ -83,6 +83,16 @@ fn string_prop(properties: Vec<(&str, &str)>, required: Vec<&str>) -> Json {
 fn tools_list() -> Json {
     let tools = vec![
         Json::object(vec![
+            ("name", Json::string("blood_languages")),
+            (
+                "description",
+                Json::string(
+                    "List supported source languages, extensions, primary runtimes, native json-function harness status and bridging notes.",
+                ),
+            ),
+            ("inputSchema", schema(Vec::new(), Vec::new())),
+        ]),
+        Json::object(vec![
             ("name", Json::string("blood_doctor")),
             (
                 "description",
@@ -116,6 +126,12 @@ fn tools_list() -> Json {
                         ("unit", "string"),
                         ("cwd", "string"),
                         ("cmd", "string"),
+                        ("effects", "array"),
+                        ("language", "string"),
+                        ("file", "string"),
+                        ("function", "string"),
+                        ("protocol", "string"),
+                        ("arity", "integer"),
                         ("force", "boolean"),
                     ],
                     vec!["unit"],
@@ -138,6 +154,11 @@ fn tools_list() -> Json {
                         ("cases", "string"),
                         ("cmd", "string"),
                         ("cwd", "string"),
+                        ("language", "string"),
+                        ("file", "string"),
+                        ("function", "string"),
+                        ("protocol", "string"),
+                        ("arity", "integer"),
                         ("no_edge_cases", "boolean"),
                     ],
                     vec!["unit"],
@@ -530,6 +551,14 @@ impl<'a> ToolArgs<'a> {
             ..Options::default()
         }
     }
+
+    fn apply_source_options(&self, opts: &mut Options) {
+        opts.language = self.str("language").map(str::to_string);
+        opts.source_file = self.str("file").map(std::path::PathBuf::from);
+        opts.function = self.str("function").map(str::to_string);
+        opts.protocol = self.str("protocol").map(str::to_string);
+        opts.arity = self.usize("arity");
+    }
 }
 
 fn require_unit<'a>(args: &'a ToolArgs<'a>) -> Result<&'a str, Json> {
@@ -540,6 +569,7 @@ fn require_unit<'a>(args: &'a ToolArgs<'a>) -> Result<&'a str, Json> {
 
 fn run_tool(name: &str, args: &ToolArgs<'_>) -> Result<Json, Json> {
     match name {
+        "blood_languages" => Ok(text_result(&crate::lang::list_json(), false)),
         "blood_doctor" => {
             let opts = Options {
                 json: true,
@@ -567,8 +597,7 @@ fn run_tool(name: &str, args: &ToolArgs<'_>) -> Result<Json, Json> {
             opts.force = args.bool("force").unwrap_or(false);
             opts.cmd = args.str("cmd").map(str::to_string);
             opts.effects = args.strings("effects");
-            // blood_bridge only accepts effects/cmd/force, so validate them by
-            // calling the workflow directly after clearing unrelated options.
+            args.apply_source_options(&mut opts);
             match cmd_bridge(&opts, unit) {
                 Ok(out) => Ok(text_result(&out, false)),
                 Err(err) => Ok(text_result(
@@ -583,6 +612,7 @@ fn run_tool(name: &str, args: &ToolArgs<'_>) -> Result<Json, Json> {
             opts.cases_file = args.str("cases").map(std::path::PathBuf::from);
             opts.cmd = args.str("cmd").map(str::to_string);
             opts.no_edge_cases = args.bool("no_edge_cases").unwrap_or(false);
+            args.apply_source_options(&mut opts);
             match cmd_record(&opts, unit) {
                 Ok(out) => Ok(text_result(&out, false)),
                 Err(err) => Ok(text_result(

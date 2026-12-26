@@ -272,6 +272,176 @@ pub fn validate_recorded(cases: &[Case]) -> Result<(), String> {
     Ok(())
 }
 
+fn function_value_pool() -> Vec<Json> {
+    vec![
+        Json::Null,
+        Json::Bool(true),
+        Json::Bool(false),
+        Json::Int(0),
+        Json::Int(1),
+        Json::Int(-1),
+        Json::Int(42),
+        Json::Int(i64::MAX),
+        Json::object(vec![("$int", Json::string("9007199254740993"))]),
+        Json::Float(1.5),
+        Json::Float(-3.25),
+        Json::object(vec![("$float", Json::string("2.0"))]),
+        Json::object(vec![("$num", Json::string("NaN"))]),
+        Json::object(vec![("$num", Json::string("Infinity"))]),
+        Json::object(vec![("$num", Json::string("-Infinity"))]),
+        Json::object(vec![("$num", Json::string("-0"))]),
+        Json::Str(String::new()),
+        Json::Str("hello".to_string()),
+        Json::Str("çğıöşü 🚀".to_string()),
+        Json::Str("line one\nline two".to_string()),
+        Json::Str("x".repeat(1024)),
+        Json::Array(vec![Json::Int(1), Json::Int(2), Json::Int(3)]),
+        Json::Array(vec![Json::string("a"), Json::Null, Json::Bool(true)]),
+        Json::object(vec![("a", Json::Int(1)), ("b", Json::string("x"))]),
+        Json::object(vec![(
+            "$tuple",
+            Json::Array(vec![Json::Int(1), Json::string("two")]),
+        )]),
+        Json::object(vec![(
+            "$set",
+            Json::Array(vec![Json::Int(1), Json::Int(2), Json::Int(3)]),
+        )]),
+        Json::object(vec![("$bytes", Json::string("aGVsbG8="))]),
+        Json::object(vec![(
+            "$hash",
+            Json::Array(vec![
+                Json::Array(vec![Json::Int(1), Json::string("one")]),
+                Json::Array(vec![Json::string("k"), Json::string("v")]),
+            ]),
+        )]),
+    ]
+}
+
+fn function_case_args(pattern: usize, arity: usize, pool: &[Json]) -> Vec<Json> {
+    let mut args = Vec::with_capacity(arity);
+    for pos in 0..arity {
+        let index = match pattern {
+            0 => 3,  // all zero
+            1 => 4,  // all one
+            2 => 5,  // all -1
+            3 => 16, // empty strings
+            4 => 17, // hello
+            5 => 0,  // null
+            6 => 1,  // true
+            7 => 2,  // false
+            _ => (pattern * 5 + pos * 7) % pool.len(),
+        };
+        args.push(pool[index.min(pool.len() - 1)].clone());
+    }
+    args
+}
+
+/// Deterministic edge-case suite for a `json-function` port. Every case is a
+/// canonical request (`{"fn":"name","args":[...]}`) and args use the same
+/// type-preserving markers as the protocol so type distinctions survive JSON.
+pub fn function_edge_cases(function: &str, arity: Option<usize>) -> Vec<Case> {
+    let count = arity.unwrap_or(1).min(16);
+    let pool = function_value_pool();
+    let labels = [
+        "zero",
+        "one",
+        "neg-one",
+        "empty-strings",
+        "hello",
+        "null",
+        "true",
+        "false",
+        "mixed-a",
+        "mixed-b",
+        "mixed-c",
+        "mixed-d",
+        "mixed-e",
+        "mixed-f",
+        "mixed-g",
+        "mixed-h",
+        "mixed-i",
+        "mixed-j",
+    ];
+    let mut cases = Vec::new();
+    let mut idx = 0usize;
+    let patterns = if count == 0 {
+        vec![0usize, 0, 0, 0, 0, 0]
+    } else {
+        (0..labels.len()).collect()
+    };
+    for pattern in patterns {
+        let args = if count == 0 {
+            Vec::new()
+        } else {
+            function_case_args(pattern, count, &pool)
+        };
+        cases.push(Case {
+            id: format!(
+                "fn-{idx:02}-{}",
+                labels.get(pattern).copied().unwrap_or("value")
+            ),
+            input: crate::protocol::request_json(function, &args),
+            args: Vec::new(),
+            expected: None,
+            exit_code: None,
+            source: Some("edge".to_string()),
+        });
+        idx += 1;
+    }
+    if count > 0 {
+        // Arity errors are observable behavior too: both a missing and an
+        // extra argument must be rejected by the original and the port alike.
+        let fewer: Vec<Json> = pool[3..3 + count.saturating_sub(1)].to_vec();
+        cases.push(Case {
+            id: format!("fn-{idx:02}-missing-arg"),
+            input: crate::protocol::request_json(function, &fewer),
+            args: Vec::new(),
+            expected: None,
+            exit_code: None,
+            source: Some("edge".to_string()),
+        });
+        idx += 1;
+        let mut extra: Vec<Json> = (0..count).map(|i| Json::Int(i as i64)).collect();
+        extra.push(Json::Int(99));
+        cases.push(Case {
+            id: format!("fn-{idx:02}-extra-arg"),
+            input: crate::protocol::request_json(function, &extra),
+            args: Vec::new(),
+            expected: None,
+            exit_code: None,
+            source: Some("edge".to_string()),
+        });
+    }
+    cases
+}
+
+/// Random valid function requests used by fuzz and held-out differential
+/// checks. Values come from the same typed pool as the edge suite.
+pub fn generate_function_inputs(
+    function: &str,
+    arity: Option<usize>,
+    count: usize,
+    seed: u64,
+) -> Vec<String> {
+    let count_args = arity.unwrap_or(1).min(16);
+    let pool = function_value_pool();
+    let mut state = if seed == 0 {
+        0x9e37_79b9_7f4a_7c15
+    } else {
+        seed
+    };
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut args = Vec::with_capacity(count_args);
+        for _ in 0..count_args {
+            let index = pick_index(&mut state, pool.len());
+            args.push(pool[index].clone());
+        }
+        out.push(crate::protocol::request_json(function, &args));
+    }
+    out
+}
+
 /// Deterministic xorshift-based input generator used by fuzz and by the gate's
 /// differential check. It intentionally produces valid UTF-8 strings only.
 pub fn generate_inputs(seeds: &[String], count: usize, seed: u64) -> Vec<String> {

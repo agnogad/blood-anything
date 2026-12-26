@@ -43,29 +43,9 @@ pub struct AnalysisReport {
     pub risk_count: usize,
 }
 
-fn detect_language(path: &Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    let lang = match ext.as_str() {
-        "ts" | "tsx" | "mts" | "cts" => "TypeScript",
-        "js" | "jsx" | "mjs" | "cjs" => "JavaScript",
-        "py" | "pyw" => "Python",
-        "go" => "Go",
-        "rs" => "Rust",
-        "c" | "h" => "C",
-        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => "C++",
-        "java" => "Java",
-        "kt" | "kts" => "Kotlin",
-        "rb" => "Ruby",
-        "php" => "PHP",
-        "cs" => "C#",
-        "swift" => "Swift",
-        "ps1" | "psm1" => "PowerShell",
-        "blood" => "Blood",
-        _ => return None,
-    };
-    Some(lang)
+fn detect_language(path: &Path) -> Option<&'static crate::lang::Language> {
+    crate::lang::from_path(path)
 }
-
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| haystack.contains(needle))
 }
@@ -81,6 +61,16 @@ fn infer_effects(content: &str) -> Vec<&'static str> {
             "readfilesync",
             "writefilesync",
             "read_to_string",
+            "readfile",
+            "read_file",
+            "file.read",
+            "file.open",
+            "file.open",
+            "fs.read",
+            "fs.write",
+            "readfilesync",
+            "writefilesync",
+            "filestream",
             "fs::",
             "std::fs",
             "std.fs",
@@ -117,6 +107,20 @@ fn infer_effects(content: &str) -> Vec<&'static str> {
             "websocket",
             "invoke-webrequest",
             "invoke-restmethod",
+            "http.client",
+            "httpx",
+            "requests.get",
+            "requests.post",
+            "urllib.request",
+            "urlopen",
+            "curl ",
+            "resty",
+            "okhttp",
+            "urlsession",
+            "httpwebrequest",
+            "lwp::",
+            "deno.fetch",
+            "bun.fetch",
         ],
     ) {
         effects.push("Net");
@@ -137,6 +141,21 @@ fn infer_effects(content: &str) -> Vec<&'static str> {
             "write-output",
             "write-host",
             "std.sys.stdio",
+            "console.writeline",
+            "fmt.println",
+            "fmt.print",
+            "println!(",
+            "println(",
+            "print!(",
+            "print(",
+            "system.out.print",
+            "puts",
+            "echo ",
+            "printf(",
+            "io.writestring",
+            "std.debug.print",
+            "writeln!(",
+            "say ",
         ],
     ) {
         effects.push("Console");
@@ -155,6 +174,16 @@ fn infer_effects(content: &str) -> Vec<&'static str> {
             "error{",
             "std.error",
             "try {",
+            "err != nil",
+            "if err",
+            "throw ",
+            "throws ",
+            "fatal(",
+            "die(",
+            "try:",
+            "catch (",
+            "catch(",
+            "rescue",
         ],
     ) {
         effects.push("Error");
@@ -496,6 +525,89 @@ fn extract_import_specs(lang: &str, content: &str) -> Vec<String> {
                     }
                 }
             }
+            "Java" | "Kotlin" | "Scala" | "Groovy" => {
+                if let Some(rest) = trimmed.strip_prefix("import ") {
+                    let module = rest
+                        .trim()
+                        .trim_start_matches("static ")
+                        .trim_end_matches(';')
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("");
+                    for part in module.split(',') {
+                        let cleaned = part.trim().trim_end_matches(".*");
+                        if !cleaned.is_empty() {
+                            specs.push(cleaned.replace('.', "/"));
+                        }
+                    }
+                }
+            }
+            "C#" | "F#" => {
+                if let Some(rest) = trimmed.strip_prefix("using ") {
+                    let module = rest
+                        .trim()
+                        .trim_start_matches("static ")
+                        .trim_end_matches(';')
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("");
+                    if !module.is_empty() {
+                        specs.push(module.replace('.', "/"));
+                    }
+                } else if let Some(rest) = trimmed.strip_prefix("open ") {
+                    let module = rest.trim().trim_end_matches(';');
+                    if !module.is_empty() {
+                        specs.push(module.replace('.', "/"));
+                    }
+                }
+            }
+            "Swift" => {
+                if trimmed.starts_with("import ") {
+                    for quoted in quoted_strings(trimmed) {
+                        specs.push(quoted);
+                    }
+                }
+            }
+            "Dart" => {
+                if trimmed.starts_with("import ") || trimmed.starts_with("export ") {
+                    for quoted in quoted_strings(trimmed) {
+                        specs.push(quoted);
+                    }
+                }
+            }
+            "Lua" => {
+                if trimmed.contains("require(") {
+                    for quoted in quoted_strings(trimmed) {
+                        specs.push(quoted.replace('.', "/"));
+                    }
+                }
+            }
+            "R" => {
+                if trimmed.contains("source(") {
+                    for quoted in quoted_strings(trimmed) {
+                        specs.push(quoted);
+                    }
+                }
+            }
+            "Elixir" => {
+                if let Some(rest) = trimmed.strip_prefix("import ") {
+                    specs.push(rest.trim().to_string());
+                } else if let Some(rest) = trimmed.strip_prefix("alias ") {
+                    specs.push(rest.trim().split(',').next().unwrap_or("").to_string());
+                }
+            }
+            "Objective-C" => {
+                if trimmed.starts_with("#import") {
+                    for quoted in quoted_strings(trimmed) {
+                        specs.push(quoted);
+                    }
+                }
+            }
+            "Shell" if trimmed.starts_with("source ") || trimmed.starts_with(". ") => {
+                for quoted in quoted_strings(trimmed) {
+                    specs.push(quoted);
+                }
+            }
             _ => {}
         }
         if trimmed.starts_with("//") {
@@ -539,24 +651,27 @@ fn quoted_strings(line: &str) -> Vec<String> {
 
 fn resolve_specifier(rel: &str, lang: &str, spec: &str, known: &BTreeSet<String>) -> Vec<String> {
     let mut targets = Vec::new();
-    let mut push_if_known = |candidate: String| {
-        if known.contains(&candidate) {
-            targets.push(candidate);
-        }
-    };
+    macro_rules! push_if_known {
+        ($candidate:expr) => {{
+            let candidate: String = $candidate;
+            if known.contains(&candidate) {
+                targets.push(candidate);
+            }
+        }};
+    }
     match lang {
         "TypeScript" | "JavaScript" => {
             let base = normalize_rel(parent_dir(rel), spec);
             let exts = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
-            push_if_known(base.clone());
+            push_if_known!(base.clone());
             for ext in exts {
-                push_if_known(format!("{base}{ext}"));
-                push_if_known(format!("{base}/index{ext}"));
+                push_if_known!(format!("{base}{ext}"));
+                push_if_known!(format!("{base}/index{ext}"));
             }
             // Handle imports written with explicit extension omitted by replacing.
             if let Some(stem) = base.rsplit_once('.').map(|(s, _)| s.to_string()) {
                 for ext in exts {
-                    push_if_known(format!("{stem}{ext}"));
+                    push_if_known!(format!("{stem}{ext}"));
                 }
             }
         }
@@ -570,42 +685,42 @@ fn resolve_specifier(rel: &str, lang: &str, spec: &str, known: &BTreeSet<String>
             let module_path = rest.replace('.', "/");
             let joined = normalize_rel(&base, &module_path);
             if !joined.is_empty() {
-                push_if_known(format!("{joined}.py"));
-                push_if_known(format!("{joined}/__init__.py"));
+                push_if_known!(format!("{joined}.py"));
+                push_if_known!(format!("{joined}/__init__.py"));
             }
             if leading_dots == 0 {
                 // `from pkg import name` where name is a submodule.
-                push_if_known(format!("{module_path}.py"));
+                push_if_known!(format!("{module_path}.py"));
             }
         }
         "C" | "C++" => {
             let base = normalize_rel(parent_dir(rel), spec);
-            push_if_known(base.clone());
+            push_if_known!(base.clone());
             if !base.starts_with('/') {
-                push_if_known(format!("{base}.h"));
-                push_if_known(format!("{base}.hpp"));
+                push_if_known!(format!("{base}.h"));
+                push_if_known!(format!("{base}.hpp"));
             }
         }
         "Ruby" => {
             let base = normalize_rel(parent_dir(rel), spec);
-            push_if_known(base.clone());
-            push_if_known(format!("{base}.rb"));
+            push_if_known!(base.clone());
+            push_if_known!(format!("{base}.rb"));
         }
         "Rust" => {
             if let Some(name) = spec.strip_prefix("mod:") {
                 let base = normalize_rel(parent_dir(rel), name);
-                push_if_known(format!("{base}.rs"));
-                push_if_known(format!("{base}/mod.rs"));
+                push_if_known!(format!("{base}.rs"));
+                push_if_known!(format!("{base}/mod.rs"));
                 if rel.starts_with("src/") {
-                    push_if_known(format!("src/{base}.rs"));
-                    push_if_known(format!("src/{base}/mod.rs"));
+                    push_if_known!(format!("src/{base}.rs"));
+                    push_if_known!(format!("src/{base}/mod.rs"));
                 }
             }
         }
         "PHP" => {
             let base = normalize_rel(parent_dir(rel), spec);
-            push_if_known(base.clone());
-            push_if_known(format!("{base}.php"));
+            push_if_known!(base.clone());
+            push_if_known!(format!("{base}.php"));
         }
         "Go" => {
             let suffix = format!("{spec}/");
@@ -616,6 +731,72 @@ fn resolve_specifier(rel: &str, lang: &str, spec: &str, known: &BTreeSet<String>
                     targets.push(candidate.clone());
                 }
             }
+        }
+        "Java" => {
+            for ext in [".java"] {
+                push_if_known!(format!("{spec}{ext}"));
+                push_if_known!(normalize_rel(parent_dir(rel), &format!("{spec}{ext}")));
+                if let Some(name) = spec.rsplit('/').next() {
+                    for candidate in known {
+                        if candidate.ends_with(&format!("/{name}{ext}")) {
+                            targets.push(candidate.clone());
+                        }
+                    }
+                }
+            }
+        }
+        "Kotlin" | "Scala" | "Groovy" => {
+            let ext = match lang {
+                "Kotlin" => ".kt",
+                "Scala" => ".scala",
+                _ => ".groovy",
+            };
+            push_if_known!(format!("{spec}{ext}"));
+            push_if_known!(normalize_rel(parent_dir(rel), &format!("{spec}{ext}")));
+            if let Some(name) = spec.rsplit('/').next() {
+                for candidate in known {
+                    if candidate.ends_with(&format!("/{name}{ext}")) {
+                        targets.push(candidate.clone());
+                    }
+                }
+            }
+        }
+        "C#" | "F#" => {
+            let ext = if lang == "C#" { ".cs" } else { ".fs" };
+            push_if_known!(format!("{spec}{ext}"));
+            push_if_known!(normalize_rel(parent_dir(rel), &format!("{spec}{ext}")));
+            if let Some(name) = spec.rsplit('/').next() {
+                for candidate in known {
+                    if candidate.ends_with(&format!("/{name}{ext}")) {
+                        targets.push(candidate.clone());
+                    }
+                }
+            }
+        }
+        "Swift" | "Dart" | "Lua" | "R" | "Elixir" => {
+            let exts: &[&str] = match lang {
+                "Swift" => &[".swift"],
+                "Dart" => &[".dart"],
+                "Lua" => &[".lua"],
+                "R" => &[".R", ".r"],
+                _ => &[".ex", ".exs"],
+            };
+            let base = normalize_rel(parent_dir(rel), spec);
+            for ext in exts {
+                push_if_known!(format!("{base}{ext}"));
+                push_if_known!(format!("{spec}{ext}"));
+            }
+        }
+        "Objective-C" => {
+            let base = normalize_rel(parent_dir(rel), spec);
+            push_if_known!(base.clone());
+            push_if_known!(format!("{base}.m"));
+            push_if_known!(format!("{base}.mm"));
+        }
+        "Shell" => {
+            let base = normalize_rel(parent_dir(rel), spec);
+            push_if_known!(base.clone());
+            push_if_known!(format!("{base}.sh"));
         }
         _ => {}
     }
@@ -652,15 +833,16 @@ pub fn analyze_repo(root: &Path) -> Result<AnalysisReport, String> {
     let mut scanned: Vec<Scanned> = Vec::new();
 
     for path in files {
-        let Some(lang) = detect_language(&path) else {
+        let Some(language) = detect_language(&path) else {
             continue;
         };
+        let lang = language.name;
         let lines = count_lines(&path);
         total_files += 1;
         total_lines += lines;
         *languages.entry(lang.to_string()).or_insert(0) += lines;
 
-        if lang != "Blood" && lines > 0 {
+        if language.id != "blood" && lines > 0 {
             let rel = if root.is_file() {
                 path.file_name()
                     .map(|name| name.to_string_lossy().into_owned())

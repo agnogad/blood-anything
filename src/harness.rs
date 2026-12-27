@@ -229,6 +229,7 @@ def main():
     error = None
     with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
         try:
+            os.environ["BLOOD_MODE"] = "original"
             module = load_module(source)
             func = resolve_callable(module, name)
             if not callable(func):
@@ -442,6 +443,7 @@ const main = async () => {
   let value = null
   let error = null
   try {
+    process.env.BLOOD_MODE = 'original'
     const mod = await import(pathToFileURL(path.resolve(file)).href)
     const fn = resolveFunction(mod, name)
     const result = await fn(...args)
@@ -938,6 +940,244 @@ my $response = $ok
 ba_emit($response);
 "###;
 
+const DRIVER_LUA: &str = r###"local source = arg[1]
+local default_fn = arg[2] or ""
+
+local function json_escape(s)
+  return '"' .. s:gsub('[%z\1-\31\\"]', function(c)
+    local map = { ['"'] = '\\"', ['\\'] = '\\\\', ['\b'] = '\\b', ['\f'] = '\\f', ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t' }
+    return map[c] or string.format('\\u%04x', c:byte())
+  end) .. '"'
+end
+
+local function is_array(t)
+  local count = 0
+  for k in pairs(t) do
+    if type(k) ~= "number" or k < 1 or math.floor(k) ~= k then return false end
+    count = count + 1
+  end
+  for i = 1, count do if t[i] == nil then return false end end
+  return true
+end
+
+local function json_encode(v)
+  local tv = type(v)
+  if v == nil then return "null" end
+  if tv == "boolean" then return v and "true" or "false" end
+  if tv == "number" then
+    if v ~= v then return '{"$num":"NaN"}' end
+    if v == math.huge then return '{"$num":"Infinity"}' end
+    if v == -math.huge then return '{"$num":"-Infinity"}' end
+    if v == 0 and 1 / v < 0 then return '{"$num":"-0"}' end
+    return tostring(v)
+  end
+  if tv == "string" then return json_escape(v) end
+  if tv == "table" then
+    if is_array(v) then
+      local items = {}
+      for i = 1, #v do items[i] = json_encode(v[i]) end
+      return "[" .. table.concat(items, ",") .. "]"
+    end
+    local keys = {}
+    for k in pairs(v) do keys[#keys + 1] = tostring(k) end
+    table.sort(keys)
+    local parts = {}
+    for _, k in ipairs(keys) do
+      parts[#parts + 1] = json_escape(k) .. ":" .. json_encode(v[k])
+    end
+    return "{" .. table.concat(parts, ",") .. "}"
+  end
+  return json_escape(tostring(v))
+end
+
+local function json_decode(str)
+  local pos = 1
+  local len = #str
+  local function skip()
+    while pos <= len and str:sub(pos, pos):match("%s") do pos = pos + 1 end
+  end
+  local parse_val
+  local function parse_str()
+    pos = pos + 1
+    local out = {}
+    while pos <= len do
+      local c = str:sub(pos, pos)
+      if c == '"' then pos = pos + 1; return table.concat(out) end
+      if c == '\\' then
+        pos = pos + 1
+        local e = str:sub(pos, pos)
+        local map = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
+        if map[e] then out[#out + 1] = map[e]; pos = pos + 1
+        elseif e == 'u' then
+          local hex = tonumber(str:sub(pos + 1, pos + 4), 16) or 63
+          out[#out + 1] = hex < 128 and string.char(hex) or '?'
+          pos = pos + 5
+        else error("invalid escape") end
+      else
+        out[#out + 1] = c; pos = pos + 1
+      end
+    end
+    error("unterminated string")
+  end
+  local function parse_arr()
+    pos = pos + 1; local arr = {}; skip()
+    if str:sub(pos, pos) == ']' then pos = pos + 1; return arr end
+    while true do
+      arr[#arr + 1] = parse_val(); skip()
+      local c = str:sub(pos, pos)
+      if c == ']' then pos = pos + 1; return arr end
+      if c ~= ',' then error("expected , or ]") end
+      pos = pos + 1
+    end
+  end
+  local function parse_obj()
+    pos = pos + 1; local obj = {}; skip()
+    if str:sub(pos, pos) == '}' then pos = pos + 1; return obj end
+    while true do
+      skip(); if str:sub(pos, pos) ~= '"' then error("expected key") end
+      local k = parse_str(); skip()
+      if str:sub(pos, pos) ~= ':' then error("expected :") end
+      pos = pos + 1; obj[k] = parse_val(); skip()
+      local c = str:sub(pos, pos)
+      if c == '}' then pos = pos + 1; return obj end
+      if c ~= ',' then error("expected , or }") end
+      pos = pos + 1
+    end
+  end
+  parse_val = function()
+    skip()
+    local c = str:sub(pos, pos)
+    if c == '"' then return parse_str() end
+    if c == '[' then return parse_arr() end
+    if c == '{' then return parse_obj() end
+    if str:sub(pos, pos + 3) == "true" then pos = pos + 4; return true end
+    if str:sub(pos, pos + 4) == "false" then pos = pos + 5; return false end
+    if str:sub(pos, pos + 3) == "null" then pos = pos + 4; return nil end
+    local num = str:match("^-?%d+%.?%d*[eE]?[+-]?%d*", pos)
+    if num and #num > 0 then pos = pos + #num; return tonumber(num) end
+    error("unexpected token at " .. pos)
+  end
+  return parse_val()
+end
+
+local function emit_err(kind, msg, out)
+  io.stdout:write(json_encode({ ok = false, error = { type = kind, message = tostring(msg) }, stdout = out or "", stderr = "" }))
+end
+
+if not source or source == "" then emit_err("ProtocolError", "missing source file argument"); os.exit(0) end
+local raw = io.stdin:read("*a") or ""
+local ok_req, req = pcall(json_decode, raw)
+if not ok_req or type(req) ~= "table" then emit_err("ProtocolError", "invalid JSON request"); os.exit(0) end
+local name = (type(req.fn) == "string" and #req.fn > 0) and req.fn or default_fn
+if name == "" then emit_err("BadRequest", "missing fn"); os.exit(0) end
+local blocked = { os = true, io = true, debug = true, package = true, dofile = true, loadfile = true, load = true, loadstring = true }
+local first = name:match("^([^%.]+)")
+if blocked[name] or blocked[first] then emit_err("SecurityError", "function '" .. name .. "' is not allowed"); os.exit(0) end
+
+local captured = {}
+local orig_print = print
+print = function(...)
+  local parts = {}
+  for i = 1, select("#", ...) do parts[i] = tostring(select(i, ...)) end
+  captured[#captured + 1] = table.concat(parts, "\t") .. "\n"
+end
+
+local chunk, load_err = loadfile(source)
+if not chunk then print = orig_print; emit_err("SyntaxError", load_err); os.exit(0) end
+local ok_load, mod = pcall(chunk)
+if not ok_load then print = orig_print; emit_err("RuntimeError", mod, table.concat(captured)); os.exit(0) end
+
+local target = (type(mod) == "table" and mod[name]) or _G[name]
+if type(target) ~= "function" then
+  print = orig_print
+  emit_err("ReferenceError", "function '" .. name .. "' not found", table.concat(captured))
+  os.exit(0)
+end
+local args = type(req.args) == "table" and req.args or {}
+local unpack_fn = table.unpack or unpack
+local ok_call, result = pcall(target, unpack_fn(args))
+print = orig_print
+if ok_call then
+  io.stdout:write(json_encode({ ok = true, value = result, stdout = table.concat(captured), stderr = "" }))
+else
+  emit_err("Error", result, table.concat(captured))
+end
+"###;
+
+const DRIVER_SH: &str = r###"#!/usr/bin/env bash
+set -u
+source_file="${1:-}"
+default_fn="${2:-}"
+json_escape() {
+  awk 'BEGIN{RS="\0"; ORS=""; s=""} {s = s $0} END{
+    gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); gsub(/\r/, "\\r", s); gsub(/\t/, "\\t", s); gsub(/\n/, "\\n", s);
+    print "\"" s "\""
+  }'
+}
+if [ -z "$source_file" ] || [ ! -f "$source_file" ]; then
+  printf '{"ok":false,"error":{"type":"ProtocolError","message":"missing source file"},"stdout":"","stderr":""}'
+  exit 0
+fi
+raw="$(cat)"
+fn_name="$(printf '%s' "$raw" | awk '{
+  if (match($0, /"fn"[ \t\r\n]*:[ \t\r\n]*"([^"\\]*)"/)) {
+    s = substr($0, RSTART, RLENGTH)
+    sub(/^"fn"[ \t\r\n]*:[ \t\r\n]*"/, "", s)
+    sub(/"$/, "", s)
+    print s
+  }
+}')"
+[ -z "$fn_name" ] && fn_name="$default_fn"
+if [ -z "$fn_name" ]; then
+  printf '{"ok":false,"error":{"type":"BadRequest","message":"missing fn"},"stdout":"","stderr":""}'
+  exit 0
+fi
+case "$fn_name" in
+  *[!A-Za-z0-9_-]*|eval|exec|source|.|rm|sh|bash|zsh|kill)
+    printf '{"ok":false,"error":{"type":"SecurityError","message":"function name not allowed"},"stdout":"","stderr":""}'
+    exit 0
+    ;;
+esac
+args=()
+while IFS= read -r item; do
+  [ -n "$item" ] && args+=("$item")
+done < <(printf '%s' "$raw" | awk '
+  {
+    if (match($0, /"args"[ \t\r\n]*:[ \t\r\n]*\[[^\]]*\]/)) {
+      s = substr($0, RSTART, RLENGTH)
+      sub(/^"args"[ \t\r\n]*:[ \t\r\n]*\[/, "", s)
+      sub(/\]$/, "", s)
+      n = split(s, parts, ",")
+      for (i = 1; i <= n; i++) {
+        p = parts[i]
+        gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", p)
+        if (p == "") continue
+        if (substr(p, 1, 1) == "\"" && substr(p, length(p), 1) == "\"") {
+          p = substr(p, 2, length(p) - 2)
+        }
+        print p
+      }
+    }
+  }
+')
+# shellcheck source=/dev/null
+. "$source_file"
+if ! declare -F "$fn_name" >/dev/null 2>&1; then
+  printf '{"ok":false,"error":{"type":"ReferenceError","message":"function not found"},"stdout":"","stderr":""}'
+  exit 0
+fi
+tmp_err="$(mktemp)"
+out="$("$fn_name" "${args[@]}" 2>"$tmp_err")"
+status=$?
+err="$(cat "$tmp_err")"
+rm -f "$tmp_err"
+if [ "$status" -eq 0 ]; then
+  printf '{"ok":true,"value":%s,"stdout":"","stderr":%s}' "$(printf '%s' "$out" | json_escape)" "$(printf '%s' "$err" | json_escape)"
+else
+  printf '{"ok":false,"error":{"type":"ExitStatus","message":"exit %d"},"stdout":%s,"stderr":%s}' "$status" "$(printf '%s' "$out" | json_escape)" "$(printf '%s' "$err" | json_escape)"
+fi
+"###;
+
 fn driver_source(language_id: &str) -> Option<(&'static str, &'static str)> {
     match language_id {
         "python" => Some(("driver.py", DRIVER_PY)),
@@ -945,6 +1185,8 @@ fn driver_source(language_id: &str) -> Option<(&'static str, &'static str)> {
         "ruby" => Some(("driver.rb", DRIVER_RB)),
         "php" => Some(("driver.php", DRIVER_PHP)),
         "perl" => Some(("driver.pl", DRIVER_PL)),
+        "lua" => Some(("driver.lua", DRIVER_LUA)),
+        "shell" => Some(("driver.sh", DRIVER_SH)),
         _ => None,
     }
 }
@@ -1447,5 +1689,67 @@ mod tests {
 
     fn find_python() -> Option<PathBuf> {
         crate::lang::find("python").and_then(crate::lang::runtime_executable)
+    }
+
+    #[test]
+    fn perl_and_bash_drivers_run_when_available() {
+        if crate::fs_util::find_in_path("perl").is_some() {
+            let dir = temp_dir("pl");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("math.pl"),
+                "sub add { my ($a, $b) = @_; return $a + $b; }\n1;\n",
+            )
+            .unwrap();
+            let mut manifest =
+                UnitManifest::new("pl-add", vec!["Console".to_string()], None).unwrap();
+            manifest
+                .configure_function(
+                    Some("perl".to_string()),
+                    Some("math.pl".to_string()),
+                    Some("add".to_string()),
+                    Some("json-function".to_string()),
+                    Some(2),
+                )
+                .unwrap();
+            let command = resolve_oracle(&manifest, &dir, None).unwrap();
+            let captured =
+                crate::process::run_shell(&command, &[], &dir, br#"{"fn":"add","args":[4,5]}"#)
+                    .unwrap();
+            assert_eq!(
+                crate::protocol::canonical_response(&captured.stdout_str()).unwrap(),
+                r#"{"ok":true,"value":9,"stdout":"","stderr":""}"#
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+        if crate::fs_util::find_in_path("bash").is_some() {
+            let dir = temp_dir("sh");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("greet.sh"), "greet() { printf 'hi %s' \"$1\"; }\n").unwrap();
+            let mut manifest =
+                UnitManifest::new("sh-greet", vec!["Console".to_string()], None).unwrap();
+            manifest
+                .configure_function(
+                    Some("shell".to_string()),
+                    Some("greet.sh".to_string()),
+                    Some("greet".to_string()),
+                    Some("json-function".to_string()),
+                    Some(1),
+                )
+                .unwrap();
+            let command = resolve_oracle(&manifest, &dir, None).unwrap();
+            let captured = crate::process::run_shell(
+                &command,
+                &[],
+                &dir,
+                br#"{"fn":"greet","args":["blood"]}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                crate::protocol::canonical_response(&captured.stdout_str()).unwrap(),
+                r#"{"ok":true,"value":"hi blood","stdout":"","stderr":""}"#
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

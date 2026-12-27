@@ -112,10 +112,11 @@ type markers, manifest fields, and supported native drivers.
 | Build / replay | `build <unit>`, `diff <unit> [--all]` |
 | Calibrate / harden | `canary`, `mutate [--strict]`, `challenge --cases <file> [--keep] [--shrink]`, `shrink --input <text>` |
 | Fresh-input checks | `fuzz [--iterations --seed --shrink --keep]`, `shadow`, `drift` |
-| Gate / evidence | `gate <unit>`, `confidence <unit>`, `obligations [--check]`, `report <unit> [--junit <file>]` |
+| Gate / evidence | `gate <unit>`, `next [unit]`, `confidence <unit>`, `obligations [--check]`, `report <unit> [--junit <file>]` |
+| Cutover / rules | `enable <unit>`, `disable <unit>`, `rules [add "<rule>"]` |
 | Measure | `bench <unit> [--iterations --cmd]` |
 | Audit / package | `log`, `map`, `package <unit>` |
-| Agents | `mcp`, `setup [--write]` |
+| Agents | `mcp`, `setup [--write] [--skill]` |
 
 ## References
 

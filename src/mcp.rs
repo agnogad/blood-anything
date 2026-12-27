@@ -505,6 +505,61 @@ fn tools_list() -> Json {
             ),
             ("inputSchema", schema(vec![("cwd", "string")], Vec::new())),
         ]),
+        Json::object(vec![
+            ("name", Json::string("blood_next")),
+            (
+                "description",
+                Json::string(
+                    "Return the single exact next command to advance a unit (or workspace) toward verified cutover.",
+                ),
+            ),
+            (
+                "inputSchema",
+                schema(vec![("unit", "string"), ("cwd", "string")], Vec::new()),
+            ),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_enable")),
+            (
+                "description",
+                Json::string(
+                    "Generate a drop-in shadow/fallback bridge and switch callers over to the gate-certified Blood port.",
+                ),
+            ),
+            (
+                "inputSchema",
+                schema(
+                    vec![("unit", "string"), ("cwd", "string"), ("force", "boolean")],
+                    vec!["unit"],
+                ),
+            ),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_disable")),
+            (
+                "description",
+                Json::string(
+                    "Disable a Blood port cutover and restore the original source file verbatim.",
+                ),
+            ),
+            (
+                "inputSchema",
+                schema(vec![("unit", "string"), ("cwd", "string")], vec!["unit"]),
+            ),
+        ]),
+        Json::object(vec![
+            ("name", Json::string("blood_rules")),
+            (
+                "description",
+                Json::string(
+                    "Read built-in and project migration rules (blood/RULES.md), or persist a new learned rule with `add`.",
+                ),
+            ),
+            (
+                "inputSchema",
+                schema(vec![("cwd", "string"), ("add", "string")], Vec::new()),
+            ),
+        ]),
     ];
     Json::object(vec![("tools", Json::Array(tools))])
 }
@@ -874,6 +929,53 @@ fn run_tool(name: &str, args: &ToolArgs<'_>) -> Result<Json, Json> {
                 )),
             }
         }
+        "blood_next" => {
+            let opts = args.options();
+            match crate::scorecard::cmd_next(&opts, args.str("unit")) {
+                Ok(out) => Ok(text_result(&out, false)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_enable" => {
+            let unit = require_unit(args)?;
+            let mut opts = args.options();
+            opts.force = args.bool("force").unwrap_or(false);
+            match crate::cutover::cmd_enable(&opts, unit) {
+                Ok(out) => Ok(text_result(&out, false)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_disable" => {
+            let unit = require_unit(args)?;
+            let opts = args.options();
+            match crate::cutover::cmd_disable(&opts, unit) {
+                Ok(out) => Ok(text_result(&out, false)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
+        "blood_rules" => {
+            let opts = args.options();
+            let pos = match args.str("add") {
+                Some(rule) => vec!["add".to_string(), rule.to_string()],
+                None => Vec::new(),
+            };
+            match crate::scorecard::cmd_rules(&opts, &pos) {
+                Ok(out) => Ok(text_result(&out, false)),
+                Err(err) => Ok(text_result(
+                    &Json::object(vec![("error", Json::string(err))]).to_compact_string(),
+                    true,
+                )),
+            }
+        }
         other => Err(text_result(&format!("unknown tool: {other}"), true)),
     }
 }
@@ -1092,6 +1194,10 @@ mod tests {
             "blood_challenge",
             "blood_shrink",
             "blood_verifier",
+            "blood_next",
+            "blood_enable",
+            "blood_disable",
+            "blood_rules",
         ] {
             assert!(
                 tools

@@ -30,8 +30,8 @@ Scaffolds real <code>package.blood</code> units with <code>needs</code>/<code>fa
 <a href="#why-blood">Why Blood</a>
 </td>
 <td width="33%" valign="top">
-<b>26-tool MCP server</b><br>
-Connect Claude Code, Codex, or any MCP client over stdio JSON-RPC 2.0 with <code>blood-anything setup --write</code>.<br>
+<b>30-tool MCP server</b><br>
+Connect Claude Code, Codex, or any MCP client over stdio JSON-RPC 2.0 with <code>blood-anything setup --write --skill</code>.<br>
 <a href="#mcp-server">MCP setup</a>
 </td>
 </tr>
@@ -96,7 +96,7 @@ If Blood is installed elsewhere, set `BLOOD_BIN` to the compiler executable. `an
 
 ## Is Blood worth it?
 
-Before porting anything, measure a real workload. `worth-it` runs it multiple times, reports median/min/max latency, and uses a real runtime profile when possible: `node <script>` is sampled with V8's `--cpu-prof`, and `python <script>` runs under `cProfile`. The hottest named function's runtime share becomes an explicit Amdahl ceiling (`measured-profile` basis). For other commands it falls back to a conservative heuristic and says so.
+Before porting anything, measure a real workload. `worth-it` runs it multiple times, reports median/min/max latency, and uses a real runtime profile when possible: `node <script>` is sampled with V8's `--cpu-prof`, `python <script>` runs under `cProfile`, and `go test ...` runs with `-cpuprofile` + `go tool pprof`. The hottest named function's runtime share becomes an explicit Amdahl ceiling (`measured-profile` basis). For other commands it falls back to a conservative heuristic and says so.
 
 ```sh
 blood-anything worth-it . --cmd "node bench.mjs" --target 1.3
@@ -136,7 +136,7 @@ blood-anything demo
 Or migrate one unit of your own repository step by step:
 
 ```text
-analyze -> worth-it -> bridge -> record -> port src/port.blood -> build -> diff -> canary -> mutate -> drift -> shadow -> fuzz -> challenge -> gate -> report
+analyze -> worth-it -> bridge -> record -> port src/port.blood -> build -> diff -> canary -> mutate -> drift -> shadow -> fuzz -> challenge -> gate -> enable -> bench -> report
 ```
 
 ```sh
@@ -197,7 +197,9 @@ blood-anything diff math-ops
 blood-anything gate math-ops
 ```
 
-Built-in native drivers exist for **Python, JavaScript, TypeScript, Ruby, PHP, and Perl** (the runtime is probed automatically; `blood-anything doctor` shows availability). Every other supported language can use the same protocol by supplying a JSON-function wrapper command with `--cmd`, or by recording expected responses in a cases file. The comparator checks the full response envelope: value types and values, object key sets (ignoring key order), array order, error class and message, captured stdout/stderr, `NaN`/`-0`/`undefined`, marker distinctions, and exit codes. `diff`, `canary`, `mutate`, `challenge`, `shrink`, `drift`, `shadow`, `fuzz`, held-out differential checks in `gate`, and `confidence` all use the same comparator in function mode.
+Built-in native drivers exist for **Python, JavaScript, TypeScript, Ruby, PHP, Perl, Lua, and Shell** (the runtime is probed automatically; `blood-anything doctor` shows availability). Every other supported language can use the same protocol by supplying a JSON-function wrapper command with `--cmd`, or by recording expected responses in a cases file. The comparator checks the full response envelope: value types and values, object key sets (ignoring key order), array order, error class and message, captured stdout/stderr, `NaN`/`-0`/`undefined`, marker distinctions, and exit codes. `diff`, `canary`, `mutate`, `challenge`, `shrink`, `drift`, `shadow`, `fuzz`, held-out differential checks in `gate`, and `confidence` all use the same comparator in function mode.
+
+Once `gate` passes, `blood-anything enable <unit>` generates a drop-in host bridge under `blood/<unit>/bridge/` (with `BLOOD_MODE=port|shadow|original` and `BLOOD_FALLBACK=1` runtime controls) and—for Python and JS/TS function ports—reversibly rebinds the original function to the compiled Blood binary. `blood-anything disable <unit>` restores the original file verbatim.
 
 ```text
 # Manifest fields added for function ports (optional, schema 1 stays compatible)
@@ -226,7 +228,10 @@ Legacy byte-exact stdin/stdout units (`--cmd "node original.mjs"` without `--fun
 | Can I trust the verifier itself? | `blood-anything selftest` and `blood-anything verifier` |
 | Would my recorded cases catch a wrong port? | `blood-anything canary <unit>` and `blood-anything mutate <unit> --strict` |
 | Is a fuzz mismatch hiding behind noisy input? | `blood-anything fuzz <unit> --shrink` or `blood-anything shrink <unit> --input "<text>"` |
-| How do I publish gate results in CI? | `blood-anything report <unit> --junit junit.xml` |
+| What should I run next? | `blood-anything next [unit]` (exact next command toward cutover) |
+| How do I switch callers to the Blood port safely? | `blood-anything enable <unit>` (reversible with `disable <unit>`) |
+| How do I save learned migration invariants? | `blood-anything rules add "<rule>"` (persisted in `blood/RULES.md`) |
+| How do I publish gate results & scorecard in CI/PRs? | `blood-anything report <unit> --junit junit.xml` (writes `REPORT.md` + `card.svg`) |
 | What happened in previous runs? | `blood-anything log` (reads `blood/audit.jsonl`) |
 
 ## Why Blood
@@ -298,13 +303,16 @@ TypeScript / JavaScript · Python · Java · C · C++ · C# · Go · Rust · Kot
 | `gate <unit>` | Run all definition-of-done checks (PASS/FAIL, exit non-zero on failure) and write `.blood-anything/last-gate.json`. |
 | `selftest` | Plant broken ports/recordings in a scratch directory and prove static, provenance, diff, literal, minimization, drift, obligation, calibration, mutation-planning, shrinking, and verifier-fingerprint checks work. |
 | `log` | Print the append-only audit trail from `blood/audit.jsonl`. |
-| `report <unit>` | Run `gate`, write `blood/<unit>/REPORT.md`, and optionally emit JUnit XML with `--junit <file>`. |
+| `report <unit>` | Run `gate`, write `blood/<unit>/REPORT.md` and `blood/<unit>/card.svg` scorecard, and optionally emit JUnit XML with `--junit <file>`. |
 | `package <unit>` | Create `blood/<unit>/dist/<unit>/` with binary, README, and SHA-256 checksums. Never publishes. |
-| `map` | List scaffolded units under `blood/` with case counts and build state. |
+| `enable <unit>` | Generate a drop-in bridge (`BLOOD_MODE=port\|shadow\|original`, `BLOOD_FALLBACK=1`) and reversibly rewire Python/JS/TS callers after `gate` passes (`--force` overrides). |
+| `disable <unit>` | Revert `enable` and restore the original source file verbatim. |
+| `next [unit]` | Inspect provenance, build, diff, gate, bench, and cutover state and return the single exact next command to run. |
+| `map` | List scaffolded units under `blood/` with case counts, recording status, gate verdict, speedup, and cutover state. |
 | `doctor` | Report Blood compiler, Clang, local runtimes, and native `json-function` harness availability. |
 | `verifier` | Show tool version, executable SHA-256, Blood compiler fingerprint, and local runtime paths/hashes used for gate receipt staleness. |
-| `rules` | Print Blood port rules (zero `unsafe`, explicit effects, pure leaves first, honest verification). |
-| `setup [--write]` | Print or merge the MCP client config into `.mcp.json`. |
+| `rules [add "<rule>"]` | Show built-in Blood port rules plus persistent project rules from `blood/RULES.md`, or add a new learned invariant. |
+| `setup [--write] [--skill]` | Print or merge the MCP client config into `.mcp.json` and optionally install the embedded coding-agent skill into `.agents/skills/blood-anything/SKILL.md`. |
 | `clean` | Remove `target/` and `.blood/` caches under `blood/*`. |
 | `demo` | Run the complete end-to-end loop in `./blood-demo` (or `--cwd <dir>`). |
 | `mcp` | Serve workflow tools over stdio using MCP JSON-RPC 2.0. |
@@ -354,9 +362,9 @@ A missing compiler is a hard failure for build checks — there is no simulated 
 
 `blood-anything mcp` speaks MCP over stdio and exposes:
 
-`blood_languages` · `blood_doctor` · `blood_analyze` · `blood_worth_it` · `blood_profile` · `blood_verifier` · `blood_bridge` · `blood_record` · `blood_cases` · `blood_build` · `blood_diff` · `blood_canary` · `blood_mutate` · `blood_challenge` · `blood_shrink` · `blood_drift` · `blood_shadow` · `blood_fuzz` · `blood_bench` · `blood_confidence` · `blood_obligations` · `blood_gate` · `blood_report` · `blood_map` · `blood_log` · `blood_selftest`
+`blood_languages` · `blood_doctor` · `blood_analyze` · `blood_worth_it` · `blood_profile` · `blood_verifier` · `blood_bridge` · `blood_record` · `blood_cases` · `blood_build` · `blood_diff` · `blood_canary` · `blood_mutate` · `blood_challenge` · `blood_shrink` · `blood_drift` · `blood_shadow` · `blood_fuzz` · `blood_bench` · `blood_confidence` · `blood_obligations` · `blood_gate` · `blood_next` · `blood_enable` · `blood_disable` · `blood_rules` · `blood_report` · `blood_map` · `blood_log` · `blood_selftest`
 
-Run `blood-anything setup --write` to merge the server entry into `.mcp.json`.
+Run `blood-anything setup --write --skill` to merge `.mcp.json` and install the agent skill.
 
 ## Agent skill
 

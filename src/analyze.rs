@@ -21,11 +21,13 @@ pub struct UnitCandidate {
     pub unit: String,
     pub path: String,
     pub language: String,
+    pub language_id: String,
     pub lines: usize,
     pub effects: Vec<&'static str>,
     pub priority: &'static str,
     pub imports: Vec<String>,
     pub imported_by: usize,
+    pub functions: Vec<String>,
     pub risks: Vec<RiskHit>,
     pub reason: String,
 }
@@ -805,12 +807,77 @@ fn resolve_specifier(rel: &str, lang: &str, spec: &str, known: &BTreeSet<String>
     targets
 }
 
+fn extract_ident_after(line: &str, prefix: &str) -> Option<String> {
+    let rest = line.strip_prefix(prefix)?.trim_start();
+    let ident: String = rest
+        .chars()
+        .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+        .collect();
+    if ident.is_empty()
+        || ident.starts_with('_')
+        || ident.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(ident)
+}
+
+pub fn extract_exported_functions(language_id: &str, content: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim_start();
+        let indented = raw_line.len() != trimmed.len();
+        let name = match language_id {
+            "python" if !indented => extract_ident_after(trimmed, "def ")
+                .or_else(|| extract_ident_after(trimmed, "async def ")),
+            "javascript" | "typescript" => extract_ident_after(trimmed, "export function ")
+                .or_else(|| extract_ident_after(trimmed, "export async function "))
+                .or_else(|| {
+                    if !indented {
+                        extract_ident_after(trimmed, "function ")
+                            .or_else(|| extract_ident_after(trimmed, "async function "))
+                    } else {
+                        None
+                    }
+                }),
+            "rust" => extract_ident_after(trimmed, "pub fn ")
+                .or_else(|| extract_ident_after(trimmed, "pub async fn ")),
+            "go" if !indented => extract_ident_after(trimmed, "func ")
+                .filter(|name| name.chars().next().is_some_and(|c| c.is_ascii_uppercase())),
+            "ruby" if !indented => extract_ident_after(trimmed, "def "),
+            "php" => extract_ident_after(trimmed, "function "),
+            "perl" if !indented => extract_ident_after(trimmed, "sub "),
+            "lua" if !indented => extract_ident_after(trimmed, "function "),
+            "shell" if !indented => {
+                if let Some(before) = trimmed.strip_suffix("() {") {
+                    extract_ident_after(&format!("f {before}"), "f ")
+                } else {
+                    extract_ident_after(trimmed, "function ")
+                }
+            }
+            _ => None,
+        };
+        if let Some(ident) = name
+            && !matches!(ident.as_str(), "main" | "init" | "new" | "test")
+            && !found.contains(&ident)
+        {
+            found.push(ident);
+            if found.len() >= 8 {
+                break;
+            }
+        }
+    }
+    found
+}
+
 struct Scanned {
     rel: String,
     lang: &'static str,
+    lang_id: &'static str,
     lines: usize,
     effects: Vec<&'static str>,
     imports_raw: Vec<String>,
+    functions: Vec<String>,
     risks: Vec<RiskHit>,
 }
 
@@ -856,13 +923,16 @@ pub fn analyze_repo(root: &Path) -> Result<AnalysisReport, String> {
             let content = fs::read_to_string(&path).unwrap_or_default();
             let effects = infer_effects(&content);
             let imports_raw = extract_import_specs(lang, &content);
+            let functions = extract_exported_functions(language.id, &content);
             let risks = detect_risks(&content);
             scanned.push(Scanned {
                 rel,
                 lang,
+                lang_id: language.id,
                 lines,
                 effects,
                 imports_raw,
+                functions,
                 risks,
             });
         }
@@ -920,11 +990,13 @@ pub fn analyze_repo(root: &Path) -> Result<AnalysisReport, String> {
             unit: slug_for(&item.rel),
             path: item.rel.clone(),
             language: item.lang.to_string(),
+            language_id: item.lang_id.to_string(),
             lines: item.lines,
             effects: item.effects.clone(),
             priority,
             imports,
             imported_by: 0,
+            functions: item.functions.clone(),
             risks: item.risks.clone(),
             reason,
         });
@@ -1089,16 +1161,28 @@ pub fn format_analysis_human(report: &AnalysisReport) -> String {
                     item.imported_by
                 ));
             }
+            if !item.functions.is_empty() {
+                out.push_str(&format!("     functions: {}\n", item.functions.join(", ")));
+            }
             for risk in &item.risks {
                 out.push_str(&format!(
                     "     risk [{}] {}:{} {}\n",
                     risk.severity, item.path, risk.line, risk.evidence
                 ));
             }
-            out.push_str(&format!(
-                "     -> blood-anything bridge {} --cmd '<original command>'\n",
-                item.unit
-            ));
+            let native_harness = crate::lang::find(&item.language_id)
+                .is_some_and(|lang| lang.harness == crate::lang::HarnessKind::Native);
+            if native_harness && let Some(first_fn) = item.functions.first() {
+                out.push_str(&format!(
+                    "     -> blood-anything bridge {} --language {} --file {} --function {}\n",
+                    item.unit, item.language_id, item.path, first_fn
+                ));
+            } else {
+                out.push_str(&format!(
+                    "     -> blood-anything bridge {} --cmd '<original command>'\n",
+                    item.unit
+                ));
+            }
         }
     }
     if report.truncated {
@@ -1143,6 +1227,7 @@ pub fn format_analysis_json(report: &AnalysisReport) -> String {
                     ("unit", Json::string(&item.unit)),
                     ("path", Json::string(&item.path)),
                     ("language", Json::string(&item.language)),
+                    ("language_id", Json::string(&item.language_id)),
                     (
                         "lines",
                         Json::Int(i64::try_from(item.lines).unwrap_or(i64::MAX)),
@@ -1156,6 +1241,10 @@ pub fn format_analysis_json(report: &AnalysisReport) -> String {
                                 .map(|effect| Json::string(*effect))
                                 .collect(),
                         ),
+                    ),
+                    (
+                        "functions",
+                        Json::Array(item.functions.iter().map(Json::string).collect()),
                     ),
                     (
                         "imports",

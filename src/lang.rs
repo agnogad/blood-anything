@@ -262,8 +262,8 @@ pub const LANGUAGES: &[Language] = &[
         block: &[("--[[", "]]")],
         runtimes: &["lua", "luajit"],
         registry: "LuaRocks",
-        harness: HarnessKind::Wrapper,
-        notes: "Use a Lua JSON wrapper (or supply function cases that already have expected values)."
+        harness: HarnessKind::Native,
+        notes: "Return a table or define a global function in the Lua file."
     ),
     lang!(
         id: "r",
@@ -442,8 +442,8 @@ pub const LANGUAGES: &[Language] = &[
         block: NONE_BLOCKS,
         runtimes: &["bash", "sh"],
         registry: "system tools",
-        harness: HarnessKind::Wrapper,
-        notes: "Shell functions can still be tested through the stdio protocol with --cmd."
+        harness: HarnessKind::Native,
+        notes: "Define shell functions in the script; arguments are passed positionally and stdout is returned."
     ),
     lang!(
         id: "sql",

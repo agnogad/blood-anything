@@ -194,7 +194,109 @@ pub fn try_profile(command: &str, cwd: &Path) -> Result<Option<ProfileReport>, S
     if binary == "python" || binary == "python3" || binary.starts_with("python3.") {
         return profile_python(&words, cwd).map(Some);
     }
+    if binary == "go" && words.get(1).map(String::as_str) == Some("test") {
+        return profile_go_test(&words, cwd).map(Some);
+    }
     Ok(None)
+}
+
+fn profile_go_test(words: &[String], cwd: &Path) -> Result<ProfileReport, String> {
+    let go = resolve_binary(&words[0]).ok_or_else(|| "go executable not found".to_string())?;
+    let dir = temp_profile_dir()?;
+    let prof_path = dir.join("cpu.prof");
+    let mut args: Vec<String> = words[1..].to_vec();
+    args.push(format!("-cpuprofile={}", prof_path.display()));
+    let output = run_program(&go, &args, cwd, b"")?;
+    if !prof_path.is_file() {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(format!(
+            "go test did not produce a CPU profile (exit {}):\n{}",
+            output.exit_code(),
+            output.diagnostic()
+        ));
+    }
+    let pprof = run_program(
+        &go,
+        &[
+            "tool".to_string(),
+            "pprof".to_string(),
+            "-top".to_string(),
+            "-unit=ms".to_string(),
+            prof_path.display().to_string(),
+        ],
+        cwd,
+        b"",
+    )?;
+    if fs::remove_dir_all(&dir).is_err() {
+        // Best-effort cleanup of our private temp dir.
+    }
+    if !pprof.success {
+        return Err(format!("go tool pprof failed:\n{}", pprof.diagnostic()));
+    }
+    parse_go_pprof_top(&pprof.stdout_str())
+}
+
+fn parse_ms_token(token: &str) -> Option<f64> {
+    if let Some(rest) = token.strip_suffix("ms") {
+        rest.parse::<f64>().ok()
+    } else if let Some(rest) = token.strip_suffix('s') {
+        rest.parse::<f64>().ok().map(|v| v * 1000.0)
+    } else {
+        token.parse::<f64>().ok()
+    }
+}
+
+pub fn parse_go_pprof_top(text: &str) -> Result<ProfileReport, String> {
+    let mut total_ms = 0.0f64;
+    let mut functions = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(pos) = trimmed.find("Total samples =") {
+            let after = &trimmed[pos + "Total samples =".len()..];
+            if let Some(tok) = after.split_whitespace().next()
+                && let Some(ms) = parse_ms_token(tok)
+            {
+                total_ms = ms;
+            }
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() < 6 || !cols[1].ends_with('%') || !cols[4].ends_with('%') {
+            continue;
+        }
+        let Some(self_ms) = parse_ms_token(cols[0]) else {
+            continue;
+        };
+        let Some(cum_ms) = parse_ms_token(cols[3]) else {
+            continue;
+        };
+        let cum_pct = cols[4].trim_end_matches('%').parse::<f64>().unwrap_or(0.0) / 100.0;
+        let name = cols[5..].join(" ");
+        let entry = name.starts_with("runtime.") || name.starts_with("testing.");
+        functions.push(HotFunction {
+            name,
+            file: "go".to_string(),
+            line: 0,
+            self_ms,
+            inclusive_ms: cum_ms,
+            share: cum_pct.clamp(0.0, 1.0),
+            entry,
+        });
+    }
+    if total_ms <= 0.0 {
+        total_ms = functions
+            .iter()
+            .map(|f| f.inclusive_ms)
+            .fold(0.0f64, f64::max);
+    }
+    functions.sort_by(|a, b| b.inclusive_ms.total_cmp(&a.inclusive_ms));
+    functions.truncate(25);
+    Ok(ProfileReport {
+        runtime: "go",
+        profiler: "go pprof",
+        total_ms,
+        functions,
+    })
 }
 
 fn profile_node(words: &[String], cwd: &Path) -> Result<ProfileReport, String> {
@@ -550,6 +652,22 @@ mod tests {
         assert!((work.inclusive_ms - 800.0).abs() < 1e-6);
         let (ceiling, best) = report.ceiling().unwrap();
         assert_eq!(best.name, "work");
+        assert!((ceiling - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_go_pprof_top_output() {
+        let sample = "\
+Showing nodes accounting for 900ms, 90% of 1000ms total
+Dropped 2 nodes
+      flat  flat%   sum%        cum   cum%
+     800ms 80.00% 80.00%      800ms 80.00%  example.com/pkg.HotLoop
+     100ms 10.00% 90.00%      900ms 90.00%  testing.(*B).launch
+";
+        let report = parse_go_pprof_top(sample).unwrap();
+        assert_eq!(report.runtime, "go");
+        let (ceiling, best) = report.ceiling().unwrap();
+        assert_eq!(best.name, "example.com/pkg.HotLoop");
         assert!((ceiling - 5.0).abs() < 1e-6);
     }
 }

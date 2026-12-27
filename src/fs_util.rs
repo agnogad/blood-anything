@@ -49,8 +49,22 @@ pub fn is_symlink(path: &Path) -> bool {
 }
 
 /// Return true if `candidate` resolves to a location inside `root` after
-/// canonicalizing existing components, rejecting symlink escapes.
+/// verifying no component beneath `root` is a symlink and canonicalizing
+/// existing components, rejecting symlink escapes.
 pub fn ensure_within_dir(root: &Path, candidate: &Path, label: &str) -> Result<(), String> {
+    if let Ok(rel) = candidate.strip_prefix(root) {
+        let mut cursor = root.to_path_buf();
+        for component in rel.components() {
+            cursor.push(component);
+            if is_symlink(&cursor) {
+                return Err(format!(
+                    "{label} {} traverses symlink component {}",
+                    candidate.display(),
+                    cursor.display()
+                ));
+            }
+        }
+    }
     let root_canon = fs::canonicalize(root)
         .map_err(|err| format!("failed to resolve directory {}: {err}", root.display()))?;
     // Walk up until we find an existing ancestor to canonicalize so new output

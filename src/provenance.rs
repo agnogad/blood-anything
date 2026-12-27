@@ -351,7 +351,14 @@ pub fn source_fingerprint_skipping(
             Ok(bytes) => bytes,
             Err(_) => continue,
         };
-        entries.push((rel, sha256_hex(&bytes)));
+        let digest = match std::str::from_utf8(&bytes) {
+            Ok(text) if text.contains("blood-anything:begin ") => {
+                let normalized = crate::cutover::strip_all_cutover_blocks(text);
+                sha256_hex(normalized.as_bytes())
+            }
+            _ => sha256_hex(&bytes),
+        };
+        entries.push((rel, digest));
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut manifest = String::new();

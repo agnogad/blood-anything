@@ -998,6 +998,12 @@ pub fn cmd_obligations(opts: &Options) -> Result<(bool, String), String> {
     for (dir, manifest) in &units {
         let mut blockers = Vec::new();
         let paths = UnitPaths::new(&opts.cwd, &manifest.unit, manifest);
+        if let Err(err) = crate::blood::validate_unit_paths(&paths) {
+            blockers.push(format!("unsafe unit path: {err}"));
+            total_blockers += blockers.len();
+            unit_rows.push((manifest.unit.clone(), blockers));
+            continue;
+        }
         let source = match fs::read_to_string(dir.join(&manifest.source)) {
             Ok(src) => {
                 if source_has_unsafe(&src).is_some() {

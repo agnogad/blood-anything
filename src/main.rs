@@ -3,6 +3,7 @@ mod audit;
 mod blood;
 mod cases;
 mod cli;
+mod cutover;
 mod diagnostics;
 mod extras;
 mod fs_util;
@@ -15,6 +16,7 @@ mod process;
 mod profile;
 mod protocol;
 mod provenance;
+mod scorecard;
 mod sha256;
 mod shrink;
 mod workflow;
@@ -29,9 +31,9 @@ use std::env;
 use std::path::Path;
 use std::process::ExitCode;
 use workflow::{
-    RULES_TEXT, cmd_bench, cmd_bridge, cmd_build, cmd_canary, cmd_challenge, cmd_clean, cmd_demo,
-    cmd_diff, cmd_doctor, cmd_fuzz, cmd_gate, cmd_map, cmd_mutate, cmd_package, cmd_record,
-    cmd_report, cmd_setup, cmd_shadow, cmd_shrink,
+    cmd_bench, cmd_bridge, cmd_build, cmd_canary, cmd_challenge, cmd_clean, cmd_demo, cmd_diff,
+    cmd_doctor, cmd_fuzz, cmd_gate, cmd_map, cmd_mutate, cmd_package, cmd_record, cmd_report,
+    cmd_setup, cmd_shadow, cmd_shrink,
 };
 
 fn require_unit<'a>(positionals: &'a [String], cmd: &str) -> Result<&'a str, String> {
@@ -205,8 +207,25 @@ fn run() -> Result<bool, String> {
             println!("{}", cmd_map(opts)?);
             Ok(true)
         }
+        "next" => {
+            print!(
+                "{}",
+                scorecard::cmd_next(opts, args.positionals.first().map(String::as_str))?
+            );
+            Ok(true)
+        }
+        "enable" => {
+            let unit = require_unit(&args.positionals, "enable")?;
+            print!("{}", cutover::cmd_enable(opts, unit)?);
+            Ok(true)
+        }
+        "disable" => {
+            let unit = require_unit(&args.positionals, "disable")?;
+            println!("{}", cutover::cmd_disable(opts, unit)?);
+            Ok(true)
+        }
         "rules" => {
-            print!("{RULES_TEXT}");
+            print!("{}", scorecard::cmd_rules(opts, &args.positionals)?);
             Ok(true)
         }
         "setup" => {

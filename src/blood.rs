@@ -616,7 +616,14 @@ pub fn validate_unit_paths(paths: &UnitPaths) -> Result<(), String> {
         ));
     }
     if paths.dir.exists() {
-        for sub in ["cases", "target", ".blood-anything", "dist"] {
+        for sub in [
+            "src",
+            "cases",
+            "target",
+            ".blood-anything",
+            "dist",
+            "bridge",
+        ] {
             let sub_path = paths.dir.join(sub);
             if is_symlink(&sub_path) {
                 return Err(format!(

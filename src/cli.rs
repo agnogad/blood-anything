@@ -42,12 +42,15 @@ Commands:
   selftest     Plant broken ports in a scratch dir and prove checks catch them
   log          Show the append-only audit trail in blood/audit.jsonl
   package      6. Build a distributable folder with checksum metadata (never publishes)
-  report       Write a unit's REPORT.md with the gate results (--junit <file>)
-  map          Show every scaffolded unit under blood/ with its status
+  enable       6b. Generate drop-in shadow/fallback bridge and switch callers to the Blood port
+  disable      6c. Revert `enable` and restore the original source file verbatim
+  next         Show the exact next command to advance a unit (or workspace) to cutover
+  report       Write a unit's REPORT.md and card.svg scorecard (--junit <file>)
+  map          Show every scaffolded unit under blood/ with provenance, gate, and cutover state
   doctor       Check Blood compiler, Clang and local runtime status
   verifier     Show tool, executable, compiler, and runtime fingerprints
-  rules        Show Blood port rules (zero unsafe, explicit effects, pure leaves first)
-  setup        Print or write the MCP / coding-agent setup config
+  rules        Show built-in + project rules (`rules add '<rule>'` persists to blood/RULES.md)
+  setup        Print or write MCP config (.mcp.json) and optionally install the agent skill (--skill)
   clean        Remove build caches and target artifacts under blood/
   demo         Run the full end-to-end loop in ./blood-demo (or --cwd <dir>)
   mcp          Serve core steps as MCP tools over stdio
@@ -82,6 +85,7 @@ Options:
   --junit <file>      Write JUnit XML test results from report
   --check             Exit non-zero if obligations remain open
   --write             Write deduplicated cases (cases --minimize) or .mcp.json (setup)
+  --skill             Also install the bundled coding-agent skill (setup --write --skill)
   -h, --help          Print help
   -V, --version       Print version
 
@@ -118,6 +122,7 @@ pub struct Options {
     pub protocol: Option<String>,
     pub arity: Option<usize>,
     pub runs: Option<usize>,
+    pub skill: bool,
 }
 
 impl Default for Options {
@@ -151,6 +156,7 @@ impl Default for Options {
             protocol: None,
             arity: None,
             runs: None,
+            skill: false,
         }
     }
 }
@@ -211,6 +217,10 @@ pub fn parse_args(args: Vec<String>) -> Result<ParsedArgs, String> {
                 "write" => {
                     reject_value(name)?;
                     options.write = true;
+                }
+                "skill" => {
+                    reject_value(name)?;
+                    options.skill = true;
                 }
                 "stats" => {
                     reject_value(name)?;
@@ -547,7 +557,10 @@ fn validate_options(parsed: &ParsedArgs) -> Result<(), String> {
         allowed("target", &["worth-it"])?;
     }
     if opts.force {
-        allowed("force", &["bridge"])?;
+        allowed("force", &["bridge", "enable"])?;
+    }
+    if opts.skill {
+        allowed("skill", &["setup"])?;
     }
     Ok(())
 }

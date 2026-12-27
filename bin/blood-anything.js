@@ -15,6 +15,8 @@ const key = `${process.platform}-${process.arch}${musl ? '-musl' : ''}`
 // binary from another package version. Source checkouts keep
 // optionalDependencies and may use a local cargo build.
 const bundled = !pkg.optionalDependencies
+const platformPackage = `blood-anything-${key}`
+const requiredVersion = pkg.optionalDependencies?.[platformPackage]
 
 function find() {
   if (bundled) {
@@ -22,9 +24,12 @@ function find() {
     return fs.existsSync(local) ? local : null
   }
   try {
-    const dir = path.dirname(require.resolve(`blood-anything-${key}/package.json`))
-    const bin = path.join(dir, exe)
-    if (fs.existsSync(bin)) return bin
+    // Node can resolve a different version from an ancestor's node_modules.
+    const manifest = require.resolve(`${platformPackage}/package.json`)
+    if (requiredVersion && require(manifest).version === requiredVersion) {
+      const bin = path.join(path.dirname(manifest), exe)
+      if (fs.existsSync(bin)) return bin
+    }
   } catch {}
   const root = path.resolve(__dirname, '..')
   for (const profile of ['release', 'debug']) {
@@ -46,7 +51,7 @@ if (!bin) {
     console.error(`blood-anything: missing bundled binary for ${key}. Reinstall blood-anything.`)
   } else {
     console.error(
-      `blood-anything: the binary package blood-anything-${key} is not installed. ` +
+      `blood-anything: could not find the binary for ${platformPackage}@${requiredVersion}. ` +
         'Install blood-anything again without --omit=optional or --no-optional, or run: cargo install blood-anything',
     )
   }

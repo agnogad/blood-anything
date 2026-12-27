@@ -26,7 +26,7 @@ use crate::shrink::shrink_with;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 const DEFAULT_WORTH_IT_TARGET: f64 = 1.3;
 const DEFAULT_WORTH_IT_RUNS: usize = 5;
@@ -951,6 +951,12 @@ fn yn(value: bool) -> &'static str {
 /// Inspect all units under `blood/` and list cutover blockers.
 pub fn cmd_obligations(opts: &Options) -> Result<(bool, String), String> {
     let blood_root = opts.cwd.join("blood");
+    if crate::fs_util::is_symlink(&blood_root) {
+        return Err(format!(
+            "refusing to scan symlinked blood directory {}",
+            blood_root.display()
+        ));
+    }
     if !blood_root.exists() {
         let msg = "obligations: no blood/ directory found yet (run `blood-anything bridge <unit>`)";
         if opts.json {
@@ -972,9 +978,14 @@ pub fn cmd_obligations(opts: &Options) -> Result<(bool, String), String> {
     let entries = fs::read_dir(&blood_root)
         .map_err(|err| format!("failed to read {}: {err}", blood_root.display()))?;
     for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() || !file_type.is_dir() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir()
-            && path.join("blood-anything.json").exists()
+        if path.join("blood-anything.json").exists()
             && let Ok(manifest) = UnitManifest::load(&path)
         {
             units.push((path, manifest));
@@ -1230,12 +1241,7 @@ pub fn cmd_verifier(opts: &Options) -> String {
 
 /// Plant intentionally broken ports in a scratch directory and prove the checks catch them.
 pub fn cmd_selftest(opts: &Options) -> Result<(bool, String), String> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let scratch = std::env::temp_dir().join(format!("blood-anything-selftest-{nanos}"));
-    fs::create_dir_all(&scratch).map_err(|err| format!("failed to create scratch dir: {err}"))?;
+    let scratch = crate::fs_util::create_private_temp_dir("blood-anything-selftest")?;
 
     let mut results: Vec<(&str, bool, &str)> = Vec::new();
 

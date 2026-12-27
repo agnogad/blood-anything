@@ -287,8 +287,14 @@ pub fn cmd_record(opts: &Options, raw_unit: &str) -> Result<String, String> {
             .clone()
             .unwrap_or_else(|| "main".to_string());
         for case in &mut cases {
-            let (_, canonical) = protocol::normalize_request(&case.input, Some(&function))
+            let (actual_fn, canonical) = protocol::normalize_request(&case.input, Some(&function))
                 .map_err(|err| format!("case '{}': {err}", case.id))?;
+            if actual_fn != function {
+                return Err(format!(
+                    "case '{}' targets function '{actual_fn}', but unit '{}' is configured for '{function}'",
+                    case.id, manifest.unit
+                ));
+            }
             case.input = canonical;
         }
     }
@@ -1398,6 +1404,16 @@ pub fn cmd_challenge(opts: &Options, raw_unit: &str) -> Result<(bool, String), S
     let mut matched = 0usize;
 
     for raw_case in &provided {
+        if function_mode && let Some(expected_fn) = manifest.function.as_deref() {
+            let (actual_fn, _) = protocol::normalize_request(&raw_case.input, Some(expected_fn))
+                .map_err(|err| format!("challenge case '{}': {err}", raw_case.id))?;
+            if actual_fn != expected_fn {
+                return Err(format!(
+                    "challenge case '{}' targets function '{actual_fn}', but unit '{}' is configured for '{expected_fn}'",
+                    raw_case.id, manifest.unit
+                ));
+            }
+        }
         let declared_expected = raw_case.expected.as_deref();
         let declared_exit = raw_case.expected_exit_code();
         let live_original = if let Some(cmd) = &command {
@@ -1810,7 +1826,14 @@ pub fn cmd_mutate(opts: &Options, raw_unit: &str) -> Result<(bool, String), Stri
     let limit = opts.limit.unwrap_or(8).min(100);
     let (mutations, truncated) = plan_mutations(&source, limit);
     let planned = mutations.len();
-    let _ = fs::remove_dir_all(paths.target.join("mutants"));
+    let mutants_dir = paths.target.join("mutants");
+    if crate::fs_util::is_symlink(&mutants_dir) {
+        return Err(format!(
+            "refusing to clean symlinked mutants directory {}",
+            mutants_dir.display()
+        ));
+    }
+    let _ = fs::remove_dir_all(&mutants_dir);
     if mutations.is_empty() {
         let clean = false;
         let passed = !opts.strict;
@@ -2682,10 +2705,10 @@ pub fn cmd_shadow(opts: &Options, raw_unit: &str) -> Result<(bool, String), Stri
     write_file_atomic(&json_path, &format!("{}\n", report_json.to_pretty_string()))?;
 
     let mut markdown = format!(
-        "# Shadow comparison — {}\n\n- Verdict: **{}**\n- Original command: `{}`\n- Matched: {}/{}\n\n",
+        "# Shadow comparison — {}\n\n- Verdict: **{}**\n- Original command: {}\n- Matched: {}/{}\n\n",
         manifest.unit,
         if passed { "PASS" } else { "FAIL" },
-        command,
+        md_inline_code(&command),
         matched,
         cases.len()
     );
@@ -3143,6 +3166,24 @@ fn sample_median_p95(samples: &[f64]) -> (f64, f64) {
     (median, p95)
 }
 
+fn md_inline_code(text: &str) -> String {
+    let sanitized: String = text
+        .chars()
+        .map(|ch| if matches!(ch, '\r' | '\n') { ' ' } else { ch })
+        .collect();
+    let max_ticks = sanitized
+        .split(|ch| ch != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    let fence = "`".repeat(max_ticks + 1);
+    if sanitized.starts_with('`') || sanitized.ends_with('`') {
+        format!("{fence} {sanitized} {fence}")
+    } else {
+        format!("{fence}{sanitized}{fence}")
+    }
+}
+
 pub fn cmd_report(opts: &Options, raw_unit: &str) -> Result<String, String> {
     let report = run_gate(opts, raw_unit)?;
     let path = unit_dir(&opts.cwd, &report.unit).join("REPORT.md");
@@ -3156,7 +3197,7 @@ pub fn cmd_report(opts: &Options, raw_unit: &str) -> Result<String, String> {
         report
             .original_cmd
             .as_deref()
-            .map(|cmd| format!("`{cmd}`"))
+            .map(md_inline_code)
             .unwrap_or_else(|| "(none)".to_string())
     );
     for check in &report.checks {
@@ -3289,7 +3330,20 @@ pub fn cmd_package(opts: &Options, raw_unit: &str) -> Result<String, String> {
         ));
     }
     let build = build_unit(&paths, &manifest)?;
-    let dist = paths.dir.join("dist").join(&manifest.unit);
+    let dist_root = paths.dir.join("dist");
+    if crate::fs_util::is_symlink(&dist_root) {
+        return Err(format!(
+            "refusing to write package through symlinked dist directory {}",
+            dist_root.display()
+        ));
+    }
+    let dist = dist_root.join(&manifest.unit);
+    if crate::fs_util::is_symlink(&dist) {
+        return Err(format!(
+            "refusing to clean symlinked dist directory {}",
+            dist.display()
+        ));
+    }
     if dist.exists() {
         fs::remove_dir_all(&dist)
             .map_err(|err| format!("failed to clean old dist {}: {err}", dist.display()))?;
@@ -3388,12 +3442,22 @@ pub fn cmd_package(opts: &Options, raw_unit: &str) -> Result<String, String> {
 
 pub fn cmd_map(opts: &Options) -> Result<String, String> {
     let root = opts.cwd.join("blood");
+    if crate::fs_util::is_symlink(&root) {
+        return Err(format!(
+            "refusing to map symlinked blood directory {}",
+            root.display()
+        ));
+    }
     let mut names = Vec::new();
     if let Ok(entries) = fs::read_dir(&root) {
         for entry in entries.flatten() {
-            if entry.path().is_dir()
-                && let Some(name) = entry.file_name().to_str()
-            {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() || !file_type.is_dir() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
                 names.push(name.to_string());
             }
         }
@@ -3555,22 +3619,31 @@ pub fn cmd_setup(opts: &Options) -> Result<String, String> {
 
 pub fn cmd_clean(opts: &Options) -> Result<String, String> {
     let root = opts.cwd.join("blood");
+    if crate::fs_util::is_symlink(&root) {
+        return Err(format!(
+            "refusing to clean symlinked blood directory {}",
+            root.display()
+        ));
+    }
     let mut removed_targets = 0usize;
     let mut removed_caches = 0usize;
     if let Ok(entries) = fs::read_dir(&root) {
         for entry in entries.flatten() {
-            let unit_path = entry.path();
-            if !unit_path.is_dir() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() || !file_type.is_dir() {
                 continue;
             }
+            let unit_path = entry.path();
             let target = unit_path.join("target");
-            if target.exists() {
+            if target.exists() && !crate::fs_util::is_symlink(&target) {
                 fs::remove_dir_all(&target)
                     .map_err(|err| format!("failed to remove {}: {err}", target.display()))?;
                 removed_targets += 1;
             }
             let cache = unit_path.join(".blood");
-            if cache.exists() {
+            if cache.exists() && !crate::fs_util::is_symlink(&cache) {
                 fs::remove_dir_all(&cache)
                     .map_err(|err| format!("failed to remove {}: {err}", cache.display()))?;
                 removed_caches += 1;
@@ -4631,6 +4704,40 @@ priv fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std
         );
         let (stale, _) = crate::provenance::gate_receipt_status(&paths, &cases, VERSION);
         assert_eq!(stale, "stale");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_and_load_unit_refuse_symlinks_escaping_unit() {
+        let dir = temp_dir("symlinks");
+        let victim = dir.join("victim");
+        let victim_target = victim.join("target");
+        fs::create_dir_all(&victim_target).unwrap();
+        let secret = victim.join("secret.blood");
+        fs::write(&secret, "pub fn x() {}\n").unwrap();
+
+        let blood_root = dir.join("blood");
+        fs::create_dir_all(&blood_root).unwrap();
+        std::os::unix::fs::symlink(&victim, blood_root.join("linked")).unwrap();
+
+        let opts = Options::for_cwd(&dir.display().to_string());
+        assert!(load_unit(&dir, "linked").is_err());
+        let cleaned = cmd_clean(&opts).unwrap();
+        assert!(cleaned.contains("removed 0 target"));
+        assert!(victim_target.is_dir());
+
+        let (paths, _manifest) =
+            crate::blood::scaffold_unit(&dir, "real", vec!["Console".to_string()], None, false)
+                .unwrap();
+        fs::remove_file(&paths.source).unwrap();
+        std::os::unix::fs::symlink(&secret, &paths.source).unwrap();
+        assert!(load_unit(&dir, "real").is_err());
+
+        std::os::unix::fs::symlink(&victim_target, &paths.target).unwrap();
+        let _ = cmd_clean(&opts).unwrap();
+        assert!(victim_target.is_dir());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

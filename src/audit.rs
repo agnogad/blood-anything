@@ -75,7 +75,20 @@ pub fn append_event(
     status: &str,
     detail: &str,
 ) -> Result<(), String> {
+    let blood_dir = cwd.join("blood");
+    if crate::fs_util::is_symlink(&blood_dir) {
+        return Err(format!(
+            "refusing to write audit log through symlinked directory {}",
+            blood_dir.display()
+        ));
+    }
     let path = audit_log_path(cwd);
+    if crate::fs_util::is_symlink(&path) {
+        return Err(format!(
+            "refusing to append audit log to symlink {}",
+            path.display()
+        ));
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
@@ -133,6 +146,23 @@ mod tests {
         assert_eq!(events[0].action, "bridge");
         assert_eq!(events[0].unit.as_deref(), Some("greet"));
         assert_eq!(events[1].status, "fail");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlinked_audit_log() {
+        let dir = std::env::temp_dir().join(format!(
+            "blood-audit-symlink-{}",
+            crate::fs_util::unique_temp_suffix()
+        ));
+        let blood = dir.join("blood");
+        fs::create_dir_all(&blood).unwrap();
+        let outside = dir.join("outside.jsonl");
+        fs::write(&outside, "").unwrap();
+        std::os::unix::fs::symlink(&outside, blood.join("audit.jsonl")).unwrap();
+        assert!(append_event(&dir, "bridge", Some("g"), "ok", "x").is_err());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "");
         let _ = fs::remove_dir_all(&dir);
     }
 }

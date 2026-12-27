@@ -174,6 +174,12 @@ pub fn run_shell(
 ) -> Result<Captured, String> {
     let mut script = String::from(command);
     for arg in args {
+        #[cfg(windows)]
+        if arg.contains(['\r', '\n', '\0']) {
+            return Err(
+                "shell argument contains control characters not supported by cmd.exe".to_string(),
+            );
+        }
         script.push(' ');
         script.push_str(&shell_quote(arg));
     }
@@ -187,19 +193,84 @@ pub fn run_shell(
     run_program(shell_path, &[flag.to_string(), script], cwd, stdin_data)
 }
 
-pub fn shell_quote(arg: &str) -> String {
-    #[cfg(windows)]
-    {
-        let mut out = String::from("\"");
+/// Quote an argument for Windows `cmd.exe /C` so neither `cmd.exe` metacharacters
+/// nor `%VAR%`/`!VAR!` expansions nor quote-escaping quirks can inject commands.
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "unit-tested on all platforms")
+)]
+fn shell_quote_windows(arg: &str) -> String {
+    // First apply standard CommandLineToArgvW quoting.
+    let needs_quotes = arg.is_empty()
+        || arg.chars().any(|ch| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '"' | '\\'
+                        | '^'
+                        | '&'
+                        | '|'
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '%'
+                        | '!'
+                        | ';'
+                        | ','
+                        | '='
+                )
+        });
+    let argv_quoted = if !needs_quotes {
+        arg.to_string()
+    } else {
+        let mut out = String::with_capacity(arg.len() + 2);
+        out.push('"');
+        let mut backslashes = 0usize;
         for ch in arg.chars() {
             match ch {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                _ => out.push(ch),
+                '\\' => backslashes += 1,
+                '"' => {
+                    for _ in 0..backslashes * 2 + 1 {
+                        out.push('\\');
+                    }
+                    out.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    for _ in 0..backslashes {
+                        out.push('\\');
+                    }
+                    backslashes = 0;
+                    out.push(ch);
+                }
             }
+        }
+        for _ in 0..backslashes * 2 {
+            out.push('\\');
         }
         out.push('"');
         out
+    };
+    // Then escape cmd.exe metacharacters with `^` so cmd passes the exact
+    // argv-quoted token verbatim without quote breakouts or variable expansion.
+    let mut out = String::with_capacity(argv_quoted.len());
+    for ch in argv_quoted.chars() {
+        if matches!(
+            ch,
+            '(' | ')' | '%' | '!' | '^' | '"' | '<' | '>' | '&' | '|' | ';' | ',' | '='
+        ) {
+            out.push('^');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn shell_quote(arg: &str) -> String {
+    #[cfg(windows)]
+    {
+        shell_quote_windows(arg)
     }
     #[cfg(not(windows))]
     {
@@ -264,5 +335,17 @@ mod tests {
             assert!(out.stdout_str().starts_with("in|"));
             assert!(out.stdout_str().contains("it's"));
         }
+    }
+
+    #[test]
+    fn windows_shell_quote_escapes_cmd_metacharacters() {
+        let quoted = shell_quote_windows(r#"a" & calc & "%PATH%!"#);
+        assert!(quoted.contains("^&"));
+        assert!(quoted.contains("^%"));
+        assert!(quoted.contains("^!"));
+        assert!(quoted.contains("^\""));
+        assert_eq!(shell_quote_windows("simple"), "simple");
+        assert_eq!(shell_quote_windows(""), "^\"^\"");
+        assert!(shell_quote_windows(r"trail\").ends_with(r#"\\^""#));
     }
 }

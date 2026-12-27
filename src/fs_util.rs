@@ -1,7 +1,78 @@
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub fn unique_temp_suffix() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{nanos}-{seq}", std::process::id())
+}
+
+/// Create a new private directory under `std::env::temp_dir()` exclusively so
+/// a pre-existing directory or symlink can never be hijacked.
+pub fn create_private_temp_dir(prefix: &str) -> Result<PathBuf, String> {
+    let base = env::temp_dir();
+    for _ in 0..64 {
+        let candidate = base.join(format!("{prefix}-{}", unique_temp_suffix()));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "failed to create temp dir {}: {err}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(format!("failed to create unique temp dir for '{prefix}'"))
+}
+
+/// Return true if `path` exists as a symlink itself (without following it).
+pub fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// Return true if `candidate` resolves to a location inside `root` after
+/// canonicalizing existing components, rejecting symlink escapes.
+pub fn ensure_within_dir(root: &Path, candidate: &Path, label: &str) -> Result<(), String> {
+    let root_canon = fs::canonicalize(root)
+        .map_err(|err| format!("failed to resolve directory {}: {err}", root.display()))?;
+    // Walk up until we find an existing ancestor to canonicalize so new output
+    // files (like a not-yet-built binary) are still verified against symlinks.
+    let mut existing = candidate;
+    while !existing.exists() && !is_symlink(existing) {
+        match existing.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => existing = parent,
+            _ => return Err(format!("{label} escapes directory {}", root.display())),
+        }
+    }
+    let resolved = fs::canonicalize(existing)
+        .map_err(|err| format!("failed to resolve {label} {}: {err}", candidate.display()))?;
+    if !resolved.starts_with(&root_canon) {
+        return Err(format!(
+            "{label} {} resolves outside {}",
+            candidate.display(),
+            root.display()
+        ));
+    }
+    Ok(())
+}
 
 pub const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -38,11 +109,47 @@ pub fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("file");
-    let tmp_path = path.with_file_name(format!(".{file_name}.tmp-{}", std::process::id()));
-    fs::write(&tmp_path, content)
-        .map_err(|err| format!("failed to write {}: {err}", tmp_path.display()))?;
+    let mut tmp_path = None;
+    let mut tmp_file = None;
+    for _ in 0..64 {
+        let candidate = path.with_file_name(format!(".{file_name}.tmp-{}", unique_temp_suffix()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                tmp_path = Some(candidate);
+                tmp_file = Some(file);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!("failed to create {}: {err}", candidate.display()));
+            }
+        }
+    }
+    let (Some(tmp_path), Some(mut file)) = (tmp_path, tmp_file) else {
+        return Err(format!(
+            "failed to allocate temporary file for {}",
+            path.display()
+        ));
+    };
+    if let Err(err) = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.flush())
+    {
+        drop(file);
+        if let Err(rm_err) = fs::remove_file(&tmp_path) {
+            let _ = rm_err;
+        }
+        return Err(format!("failed to write {}: {err}", tmp_path.display()));
+    }
+    drop(file);
     if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
+        if let Err(rm_err) = fs::remove_file(&tmp_path) {
+            let _ = rm_err;
+        }
         return Err(format!("failed to replace {}: {err}", path.display()));
     }
     Ok(())

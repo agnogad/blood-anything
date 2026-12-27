@@ -960,11 +960,74 @@ pub fn handle_request(line: &str) -> String {
     }
 }
 
+const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+enum LineRead {
+    Line(String),
+    Eof,
+    TooLarge(String),
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> Result<LineRead, String> {
+    let mut buf = Vec::new();
+    let mut exceeded = false;
+    loop {
+        let available = reader
+            .fill_buf()
+            .map_err(|err| format!("stdin read error: {err}"))?;
+        if available.is_empty() {
+            if buf.is_empty() && !exceeded {
+                return Ok(LineRead::Eof);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if !exceeded && buf.len() + pos <= limit {
+                buf.extend_from_slice(&available[..pos]);
+            } else {
+                exceeded = true;
+            }
+            reader.consume(pos + 1);
+            break;
+        }
+        if !exceeded && buf.len() + available.len() <= limit {
+            buf.extend_from_slice(available);
+        } else {
+            exceeded = true;
+        }
+        let len = available.len();
+        reader.consume(len);
+    }
+    if exceeded {
+        return Ok(LineRead::TooLarge(format!(
+            "request exceeds {limit} byte limit"
+        )));
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    String::from_utf8(buf)
+        .map(LineRead::Line)
+        .map_err(|err| format!("stdin UTF-8 error: {err}"))
+}
+
 pub fn run_mcp_stdio() -> Result<(), String> {
     let stdin = io::stdin();
+    let mut reader = stdin.lock();
     let mut stdout = io::stdout();
-    for line in stdin.lock().lines() {
-        let line = line.map_err(|err| format!("stdin read error: {err}"))?;
+    loop {
+        let line = match read_bounded_line(&mut reader, MAX_MCP_LINE_BYTES)? {
+            LineRead::Line(line) => line,
+            LineRead::Eof => break,
+            LineRead::TooLarge(msg) => {
+                let reply = error_response(Json::Null, -32600, &msg);
+                writeln!(stdout, "{reply}").map_err(|e| format!("stdout write error: {e}"))?;
+                stdout
+                    .flush()
+                    .map_err(|e| format!("stdout flush error: {e}"))?;
+                continue;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -1106,5 +1169,18 @@ mod tests {
             .unwrap();
         assert!(text.contains("Console"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_bounded_line_rejects_oversized_requests() {
+        let mut cursor = io::Cursor::new(b"123456\nshort\n".as_slice());
+        assert!(matches!(
+            read_bounded_line(&mut cursor, 4).unwrap(),
+            LineRead::TooLarge(_)
+        ));
+        assert!(matches!(
+            read_bounded_line(&mut cursor, 8).unwrap(),
+            LineRead::Line(ref line) if line == "short"
+        ));
     }
 }

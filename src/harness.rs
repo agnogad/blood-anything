@@ -162,9 +162,21 @@ def load_module(path):
     spec.loader.exec_module(module)
     return module
 
+BLOCKED_PY_MODULES = frozenset((
+    "builtins", "codecs", "ctypes", "glob", "http", "importlib", "io", "os",
+    "pathlib", "pickle", "shutil", "signal", "socket", "subprocess", "sys",
+    "tempfile", "urllib",
+))
+BLOCKED_PY_NAMES = frozenset(("eval", "exec", "compile", "open", "__import__"))
+
 def resolve_callable(module, name):
+    parts = name.split(".")
+    if any(not part or (part.startswith("__") and part.endswith("__")) for part in parts):
+        raise AttributeError("function '%s' is not allowed" % name)
+    if parts[0] in BLOCKED_PY_NAMES or parts[0] in BLOCKED_PY_MODULES:
+        raise AttributeError("function '%s' is not allowed" % name)
     target = module
-    for part in name.split("."):
+    for part in parts:
         if hasattr(target, part):
             target = getattr(target, part)
             continue
@@ -172,7 +184,7 @@ def resolve_callable(module, name):
         if default is not None:
             candidate = default
             ok = True
-            for piece in name.split("."):
+            for piece in parts:
                 if hasattr(candidate, piece):
                     candidate = getattr(candidate, piece)
                 else:
@@ -278,6 +290,7 @@ const installCapture = (buf) => {
   }
 }
 
+const TYPED_ARRAYS = new Set(['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array'])
 const MARKERS = new Set(['$undefined', '$num', '$bigint', '$utf16', '$map', '$set', '$date', '$regexp', '$bytes', '$buffer', '$typed', '$object'])
 const looksLikeMarker = (v) => {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) return false
@@ -347,7 +360,12 @@ const dec = (v) => {
   }
   if ('$bytes' in v) return Uint8Array.from(v.$bytes)
   if ('$buffer' in v) return Buffer.from(v.$buffer)
-  if ('$typed' in v) return globalThis[v.$typed.kind].from(v.$typed.values.map(dec))
+  if ('$typed' in v) {
+    if (!TYPED_ARRAYS.has(v.$typed.kind) || typeof globalThis[v.$typed.kind] !== 'function') {
+      throw new Error(`unsupported typed array kind: ${v.$typed.kind}`)
+    }
+    return globalThis[v.$typed.kind].from(v.$typed.values.map(dec))
+  }
   return v
 }
 const errorType = (e) => {
@@ -541,13 +559,25 @@ def dec(v)
   end
 end
 
+BLOCKED_METHODS = %w[
+  eval instance_eval class_eval module_eval system exec spawn popen
+  send __send__ public_send load require require_relative open syscall fork
+  binding const_get const_set remove_const const_defined? method
+  instance_variable_get instance_variable_set
+  delete unlink rmdir write binwrite chmod chown symlink link rename truncate
+  capture2 capture2e capture3 read binread readlines glob kill exit exit! abort trap
+].freeze
+BLOCKED_CONSTS = %w[IO File Dir Kernel Process Open3 FileUtils ENV Object BasicObject Module Class].freeze
+
 def resolve_callable(name)
+  raise NoMethodError, "method '#{name}' is not allowed" if BLOCKED_METHODS.include?(name)
   receiver = Object.new
   if receiver.respond_to?(name, true)
     return ->(*args) { receiver.send(name, *args) }
   end
   parts = name.split('.')
   if parts.size > 1
+    raise NoMethodError, "method '#{name}' is not allowed" if BLOCKED_CONSTS.include?(parts.first) || parts.any? { |p| BLOCKED_METHODS.include?(p) }
     begin
       mod = Object.const_get(parts.first)
       return ->(*args) { mod.send(parts[1..].join('.'), *args) }
@@ -764,6 +794,10 @@ try {
             throw new Error("Call to undefined function $name()");
         }
     } else {
+        $ref = new ReflectionFunction($name);
+        if ($ref->isInternal()) {
+            throw new Error("Calling internal PHP function '$name' is not allowed");
+        }
         $value = ba_enc($name(...$args));
     }
 } catch (Throwable $e) {
@@ -868,17 +902,22 @@ my $err = '';
 my $ok = 1;
 my $value;
 my $error;
+my @result;
+my %BLOCKED_PL = map { $_ => 1 } qw(eval system exec open unlink rename symlink chmod chown rmdir kill fork require do use);
 {
     open my $out_fh, '>', \$out or die $!;
     open my $err_fh, '>', \$err or die $!;
     local *STDOUT = $out_fh;
     local *STDERR = $err_fh;
     my $eval_ok = eval {
+        if ($BLOCKED_PL{$name} || $name =~ /^(?:CORE|POSIX|File|IO)::/i) {
+            die "Subroutine '$name' is not allowed\n";
+        }
         my $return = do $source;
         if ($@) { die $@; }
-        if (!defined &{$name}) { die "Call to undefined subroutine $name\n"; }
         no strict 'refs';
-        my @result = &{$name}(@args);
+        if (!defined &{$name}) { die "Call to undefined subroutine $name\n"; }
+        @result = &{$name}(@args);
         return 1;
     };
     if ($eval_ok) {

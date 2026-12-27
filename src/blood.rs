@@ -1,6 +1,9 @@
 //! Blood compiler integration, unit manifests, scaffolding, and source checks.
 
-use crate::fs_util::{collect_files, find_in_path, sanitize_unit_name, write_file_atomic};
+use crate::fs_util::{
+    collect_files, ensure_within_dir, find_in_path, is_symlink, sanitize_unit_name,
+    write_file_atomic,
+};
 use crate::json::{self, Json};
 use crate::process::{Captured, run_program};
 use crate::sha256::sha256_hex;
@@ -200,6 +203,7 @@ impl UnitManifest {
         original_cmd: Option<String>,
     ) -> Result<Self, String> {
         let clean = sanitize_unit_name(unit)?;
+        validate_effects(&effects)?;
         let package = package_name_for(&clean);
         let entry = format!("{package}.main");
         let binary = format!("target/{}", default_binary_name(&package));
@@ -246,10 +250,9 @@ impl UnitManifest {
             self.original_file = Some(file);
         }
         if let Some(name) = function {
-            if name.trim().is_empty() {
-                return Err("--function must not be empty".to_string());
-            }
-            self.function = Some(name);
+            let trimmed = name.trim();
+            validate_function_name(trimmed)?;
+            self.function = Some(trimmed.to_string());
         }
         if let Some(mode) = protocol {
             let normalized = mode.trim().to_ascii_lowercase();
@@ -373,6 +376,9 @@ impl UnitManifest {
             Some(_) => return Err("manifest field \"schema\" must be an integer".to_string()),
             None => 1,
         };
+        validate_package_name(&package)?;
+        validate_entry_name(&entry)?;
+        validate_effects(&effects)?;
         validate_relative_path("source", &source)?;
         validate_relative_path("cases", &cases)?;
         validate_relative_path("binary", &binary)?;
@@ -389,7 +395,11 @@ impl UnitManifest {
             }
         };
         let function = match value.get("function") {
-            Some(Json::Str(name)) if !name.trim().is_empty() => Some(name.clone()),
+            Some(Json::Str(name)) if !name.trim().is_empty() => {
+                let trimmed = name.trim();
+                validate_function_name(trimmed)?;
+                Some(trimmed.to_string())
+            }
             Some(Json::Str(_)) | Some(Json::Null) | None => None,
             Some(_) => return Err("manifest field \"function\" must be a string".to_string()),
         };
@@ -457,11 +467,128 @@ impl UnitManifest {
     }
 }
 
+fn is_valid_ident(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 64
+        && text
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        && text
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn validate_package_name(package: &str) -> Result<(), String> {
+    if !is_valid_ident(package) {
+        return Err(format!(
+            "manifest field \"package\" has invalid identifier '{package}'"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_entry_name(entry: &str) -> Result<(), String> {
+    if entry.is_empty()
+        || entry.starts_with('-')
+        || entry.split('.').any(|part| !is_valid_ident(part))
+    {
+        return Err(format!(
+            "manifest field \"entry\" must be a dot-separated identifier (got '{entry}')"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_effects(effects: &[String]) -> Result<(), String> {
+    for effect in effects {
+        let valid = !effect.is_empty()
+            && effect
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphabetic())
+            && effect
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.');
+        if !valid {
+            return Err(format!("invalid effect name '{effect}'"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_function_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("--function must not be empty".to_string());
+    }
+    if name.chars().any(char::is_control) {
+        return Err("invalid function name: control characters are not allowed".to_string());
+    }
+    Ok(())
+}
+
+fn sanitize_comment_line(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
+fn replace_placeholders(template: &str, replacements: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while !rest.is_empty() {
+        let mut matched = None;
+        for (needle, value) in replacements {
+            if let Some(after) = rest.strip_prefix(needle) {
+                matched = Some((*value, after));
+                break;
+            }
+        }
+        if let Some((value, after)) = matched {
+            out.push_str(value);
+            rest = after;
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn has_windows_drive_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 fn validate_relative_path(field: &str, path: &str) -> Result<(), String> {
     if path.is_empty()
+        || path.contains('\0')
         || Path::new(path).is_absolute()
+        || path.starts_with(['/', '\\'])
+        || has_windows_drive_prefix(path)
         || path.split(['/', '\\']).any(|part| part == "..")
     {
+        return Err(format!(
+            "manifest field \"{field}\" must be a relative path inside the unit directory"
+        ));
+    }
+    let mut has_normal = false;
+    for component in Path::new(path).components() {
+        match component {
+            std::path::Component::Normal(_) => has_normal = true,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(format!(
+                    "manifest field \"{field}\" must be a relative path inside the unit directory"
+                ));
+            }
+        }
+    }
+    if !has_normal {
         return Err(format!(
             "manifest field \"{field}\" must be a relative path inside the unit directory"
         ));
@@ -473,9 +600,56 @@ pub fn unit_dir(cwd: &Path, unit: &str) -> PathBuf {
     cwd.join("blood").join(unit)
 }
 
+pub fn validate_unit_paths(paths: &UnitPaths) -> Result<(), String> {
+    if let Some(blood_root) = paths.dir.parent()
+        && is_symlink(blood_root)
+    {
+        return Err(format!(
+            "refusing to use symlinked blood directory {}",
+            blood_root.display()
+        ));
+    }
+    if is_symlink(&paths.dir) {
+        return Err(format!(
+            "refusing to use symlinked unit directory {}",
+            paths.dir.display()
+        ));
+    }
+    if paths.dir.exists() {
+        for sub in ["cases", "target", ".blood-anything", "dist"] {
+            let sub_path = paths.dir.join(sub);
+            if is_symlink(&sub_path) {
+                return Err(format!(
+                    "refusing to use symlinked unit subdirectory {}",
+                    sub_path.display()
+                ));
+            }
+        }
+        ensure_within_dir(&paths.dir, &paths.source, "manifest source")?;
+        ensure_within_dir(&paths.dir, &paths.cases, "manifest cases")?;
+        ensure_within_dir(&paths.dir, &paths.binary, "manifest binary")?;
+        ensure_within_dir(&paths.dir, &paths.package, "package manifest")?;
+        ensure_within_dir(&paths.dir, &paths.manifest, "unit manifest")?;
+    }
+    Ok(())
+}
+
 pub fn load_unit(cwd: &Path, raw_unit: &str) -> Result<(UnitPaths, UnitManifest), String> {
     let unit = sanitize_unit_name(raw_unit)?;
+    let blood_root = cwd.join("blood");
+    if is_symlink(&blood_root) {
+        return Err(format!(
+            "refusing to load unit '{unit}' from symlinked directory {}",
+            blood_root.display()
+        ));
+    }
     let dir = unit_dir(cwd, &unit);
+    if is_symlink(&dir) {
+        return Err(format!(
+            "refusing to load unit '{unit}' from symlinked directory {}",
+            dir.display()
+        ));
+    }
     if !dir.exists() {
         return Err(format!(
             "unit '{unit}' not found at {}; run `blood-anything bridge {unit}` first",
@@ -492,6 +666,7 @@ pub fn load_unit(cwd: &Path, raw_unit: &str) -> Result<(UnitPaths, UnitManifest)
         ));
     }
     let paths = UnitPaths::new(cwd, &unit, &manifest);
+    validate_unit_paths(&paths)?;
     Ok((paths, manifest))
 }
 
@@ -568,12 +743,17 @@ test "port stub identity" {
 //     assert n <= 128
 // }
 "#;
-    template
-        .replace("__UNIT__", unit)
-        .replace("__EFFECTS__", &effect_line)
-        .replace("__SERVICES__", &services_hint)
-        .replace("__FUNC__", &func)
-        .replace("__PACKAGE__", &package)
+    let effect_comment = sanitize_comment_line(&effect_line);
+    replace_placeholders(
+        template,
+        &[
+            ("__UNIT__", unit),
+            ("__EFFECTS__", &effect_comment),
+            ("__SERVICES__", &services_hint),
+            ("__FUNC__", &func),
+            ("__PACKAGE__", &package),
+        ],
+    )
 }
 
 fn blood_ident(text: &str) -> String {
@@ -605,12 +785,21 @@ pub fn function_port_template(
     let package = package_name_for(unit);
     let fn_ident = format!("port_{}", blood_ident(function));
     let fn_json = crate::json::Json::string(function).to_compact_string();
-    let fn_escaped = function.replace('\\', "\\\\").replace('"', "\\\"");
+    let req_json = crate::json::Json::string(
+        crate::json::Json::object(vec![
+            ("fn", crate::json::Json::string(function)),
+            ("args", crate::json::Json::Array(Vec::new())),
+        ])
+        .to_compact_string(),
+    )
+    .to_compact_string();
+    let fn_comment = sanitize_comment_line(function);
     let effect_line = if effects.is_empty() {
         "Console".to_string()
     } else {
         effects.join(", ")
     };
+    let effect_comment = sanitize_comment_line(&effect_line);
     let mut arg_lines = String::new();
     let listed = arity.unwrap_or(1);
     for idx in 0..listed.min(16) {
@@ -621,8 +810,8 @@ pub fn function_port_template(
     if arg_lines.is_empty() {
         arg_lines.push_str("//   (zero-argument function: use `args` directly if needed)\n");
     }
-    let language_label = language.unwrap_or("original language");
-    let file_label = original_file.unwrap_or("(unknown original file)");
+    let language_label = sanitize_comment_line(language.unwrap_or("original language"));
+    let file_label = sanitize_comment_line(original_file.unwrap_or("(unknown original file)"));
     let template = r#"// Blood port generated by blood-anything (unit: __UNIT__).
 // Function port: __FUNCTION__  (language: __LANGUAGE__, source: __FILE__)
 // Suggested effects from analysis: __EFFECTS__
@@ -699,24 +888,27 @@ priv fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std
 }
 
 test "response envelope" {
-    let request = std.json.Value.parse("{\"fn\":\"__FUNCTION_ESCAPED__\",\"args\":[]}")?
+    let request = std.json.Value.parse(__REQUEST_JSON__)?
     let response = handle(request)
     let ok = try { response.get("ok")? } catch { _ => std.json.Value.Null }
     assert ok.as_bool().is_some()
 }
 "#;
-    template
-        .replace("__UNIT__", unit)
-        .replace("__FUNCTION_ESC__", &fn_escaped)
-        .replace("__FUNCTION_ESCAPED__", &fn_escaped)
-        .replace("__FUNCTION_JSON__", &fn_json)
-        .replace("__FUNCTION__", function)
-        .replace("__LANGUAGE__", language_label)
-        .replace("__FILE__", file_label)
-        .replace("__EFFECTS__", &effect_line)
-        .replace("__ARG_HINTS__", arg_lines.trim_end())
-        .replace("__FUNC__", &fn_ident)
-        .replace("__PACKAGE__", &package)
+    replace_placeholders(
+        template,
+        &[
+            ("__REQUEST_JSON__", &req_json),
+            ("__FUNCTION_JSON__", &fn_json),
+            ("__FUNCTION__", &fn_comment),
+            ("__LANGUAGE__", &language_label),
+            ("__FILE__", &file_label),
+            ("__EFFECTS__", &effect_comment),
+            ("__ARG_HINTS__", arg_lines.trim_end()),
+            ("__UNIT__", unit),
+            ("__FUNC__", &fn_ident),
+            ("__PACKAGE__", &package),
+        ],
+    )
 }
 
 pub fn gitignore_template() -> &'static str {
@@ -750,6 +942,7 @@ pub fn scaffold_unit_with_manifest(
         ));
     }
     let paths = UnitPaths::new(cwd, &unit, &manifest);
+    validate_unit_paths(&paths)?;
     write_file_atomic(
         &paths.package,
         &package_template(&manifest.package, &manifest.entry),
@@ -929,6 +1122,29 @@ pub fn code_only(source: &str) -> String {
             }
             continue;
         }
+        if byte == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'*' {
+            let mut depth = 1usize;
+            out.push(b' ');
+            out.push(b' ');
+            idx += 2;
+            while idx < bytes.len() && depth > 0 {
+                if bytes[idx] == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'*' {
+                    depth += 1;
+                    out.push(b' ');
+                    out.push(b' ');
+                    idx += 2;
+                } else if bytes[idx] == b'*' && idx + 1 < bytes.len() && bytes[idx + 1] == b'/' {
+                    depth -= 1;
+                    out.push(b' ');
+                    out.push(b' ');
+                    idx += 2;
+                } else {
+                    out.push(if bytes[idx] == b'\n' { b'\n' } else { b' ' });
+                    idx += 1;
+                }
+            }
+            continue;
+        }
         if byte == b'r' || byte == b'b' {
             // Raw string: r"..." / r#"..."# / br#"..."#
             let mut probe = idx + 1;
@@ -971,8 +1187,7 @@ pub fn code_only(source: &str) -> String {
                 }
             }
         }
-        if byte == b'"' || byte == b'\'' {
-            let quote = byte;
+        if byte == b'"' {
             out.push(b' ');
             idx += 1;
             while idx < bytes.len() {
@@ -986,7 +1201,7 @@ pub fn code_only(source: &str) -> String {
                     }
                     continue;
                 }
-                if current == quote {
+                if current == b'"' {
                     out.push(b' ');
                     idx += 1;
                     break;
@@ -995,6 +1210,36 @@ pub fn code_only(source: &str) -> String {
                 idx += 1;
             }
             continue;
+        }
+        if byte == b'\'' {
+            // Only mask complete single-line char literals ('a', '\n', '\u{...}'),
+            // never lifetimes like `'a` that could hide subsequent code.
+            let mut probe = idx + 1;
+            if probe < bytes.len() && bytes[probe] == b'\\' {
+                probe += 1;
+                if probe < bytes.len()
+                    && bytes[probe] == b'u'
+                    && bytes.get(probe + 1) == Some(&b'{')
+                {
+                    probe += 2;
+                    while probe < bytes.len() && bytes[probe] != b'}' && bytes[probe] != b'\n' {
+                        probe += 1;
+                    }
+                    if bytes.get(probe) == Some(&b'}') {
+                        probe += 1;
+                    }
+                } else if probe < bytes.len() && bytes[probe] != b'\n' {
+                    probe += 1;
+                }
+            } else if probe < bytes.len() && bytes[probe] != b'\n' {
+                let ch_len = source[probe..].chars().next().map_or(1, char::len_utf8);
+                probe += ch_len;
+            }
+            if bytes.get(probe) == Some(&b'\'') {
+                out.extend(std::iter::repeat_n(b' ', probe - idx + 1));
+                idx = probe + 1;
+                continue;
+            }
         }
         out.push(byte);
         idx += 1;
@@ -1130,6 +1375,47 @@ mod tests {
     fn rejects_manifest_paths_that_escape_the_unit() {
         let value = json::parse(r#"{"unit":"x","source":"../../etc/passwd"}"#).unwrap();
         assert!(UnitManifest::from_json(&value).is_err());
+        let win_drive = json::parse(r#"{"unit":"x","source":"C:secret.blood"}"#).unwrap();
+        assert!(UnitManifest::from_json(&win_drive).is_err());
+        let dot_only = json::parse(r#"{"unit":"x","binary":"."}"#).unwrap();
+        assert!(UnitManifest::from_json(&dot_only).is_err());
+        let bad_entry = json::parse(r#"{"unit":"x","entry":"--flag"}"#).unwrap();
+        assert!(UnitManifest::from_json(&bad_entry).is_err());
+        let bad_effect = json::parse(r#"{"unit":"x","effects":["Console\nunsafe {}"]}"#).unwrap();
+        assert!(UnitManifest::from_json(&bad_effect).is_err());
+        let bad_fn = json::parse(r#"{"unit":"x","function":"foo\nunsafe {}"}"#).unwrap();
+        assert!(UnitManifest::from_json(&bad_fn).is_err());
+    }
+
+    #[test]
+    fn detects_unsafe_across_block_comments_and_lifetimes() {
+        assert_eq!(source_has_unsafe("/* \" */ unsafe { } /* \" */"), Some(1));
+        assert_eq!(
+            source_has_unsafe("/* outer /* \" */ inner */ unsafe { }"),
+            Some(1)
+        );
+        assert_eq!(
+            source_has_unsafe("fn f<'a>(x: &'a str) { unsafe { } let y = 'b'; }"),
+            Some(1)
+        );
+        assert_eq!(
+            source_has_unsafe("/* unsafe */ fn f() { let c = 'a'; }"),
+            None
+        );
+    }
+
+    #[test]
+    fn function_template_does_not_reexpand_placeholders_or_break_comments() {
+        let rendered = function_port_template(
+            "demo",
+            "__PACKAGE__\nunsafe {}",
+            Some(1),
+            &["Console\nunsafe {}".to_string()],
+            Some("python\nunsafe {}"),
+            Some("a.py\nunsafe {}"),
+        );
+        assert!(source_has_unsafe(&rendered).is_none());
+        assert!(rendered.contains("match fn_name {\n        \"__PACKAGE__\\nunsafe {}\" =>"));
     }
 
     #[test]

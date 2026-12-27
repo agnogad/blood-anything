@@ -4,13 +4,12 @@
 //! profiler (V8 CPU profile or Python cProfile) and compute an Amdahl ceiling
 //! from the hottest function's measured inclusive share.
 
-use crate::fs_util::find_in_path;
+use crate::fs_util::{create_private_temp_dir, find_in_path};
 use crate::json::{self, Json};
 use crate::process::run_program;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub struct HotFunction {
@@ -143,15 +142,8 @@ fn count_to_f64(value: i64) -> f64 {
     value.to_string().parse::<f64>().unwrap_or(0.0)
 }
 
-fn temp_profile_dir() -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    std::env::temp_dir().join(format!(
-        "blood-anything-profile-{}-{nanos}",
-        std::process::id()
-    ))
+fn temp_profile_dir() -> Result<PathBuf, String> {
+    create_private_temp_dir("blood-anything-profile")
 }
 
 const PYTHON_WRAPPER: &str = r#"
@@ -207,9 +199,7 @@ pub fn try_profile(command: &str, cwd: &Path) -> Result<Option<ProfileReport>, S
 
 fn profile_node(words: &[String], cwd: &Path) -> Result<ProfileReport, String> {
     let node = resolve_binary(&words[0]).ok_or_else(|| "node executable not found".to_string())?;
-    let dir = temp_profile_dir();
-    fs::create_dir_all(&dir)
-        .map_err(|err| format!("failed to create profile dir {}: {err}", dir.display()))?;
+    let dir = temp_profile_dir()?;
     let mut args = vec![
         "--cpu-prof".to_string(),
         "--cpu-prof-dir".to_string(),
@@ -224,7 +214,13 @@ fn profile_node(words: &[String], cwd: &Path) -> Result<ProfileReport, String> {
     let text = match fs::read_to_string(&profile_path) {
         Ok(text) => text,
         Err(err) => {
-            let _ = fs::remove_dir_all(&dir);
+            if fs::remove_dir_all(&dir).is_err() {
+                return Err(format!(
+                    "node did not produce a CPU profile (exit {}): {err}\n{}",
+                    output.exit_code(),
+                    output.stderr_str()
+                ));
+            }
             return Err(format!(
                 "node did not produce a CPU profile (exit {}): {err}\n{}",
                 output.exit_code(),
@@ -232,16 +228,16 @@ fn profile_node(words: &[String], cwd: &Path) -> Result<ProfileReport, String> {
             ));
         }
     };
-    let _ = fs::remove_dir_all(&dir);
+    if fs::remove_dir_all(&dir).is_err() {
+        // Best-effort cleanup of our private temp dir.
+    }
     parse_cpuprofile(&text)
 }
 
 fn profile_python(words: &[String], cwd: &Path) -> Result<ProfileReport, String> {
     let python =
         resolve_binary(&words[0]).ok_or_else(|| "python executable not found".to_string())?;
-    let dir = temp_profile_dir();
-    fs::create_dir_all(&dir)
-        .map_err(|err| format!("failed to create profile dir {}: {err}", dir.display()))?;
+    let dir = temp_profile_dir()?;
     let out = dir.join("profile.json");
     let mut args = vec![
         "-c".to_string(),
@@ -254,7 +250,13 @@ fn profile_python(words: &[String], cwd: &Path) -> Result<ProfileReport, String>
     let text = match fs::read_to_string(&out) {
         Ok(text) => text,
         Err(err) => {
-            let _ = fs::remove_dir_all(&dir);
+            if fs::remove_dir_all(&dir).is_err() {
+                return Err(format!(
+                    "python did not produce a profile (exit {}): {err}\n{}",
+                    output.exit_code(),
+                    output.stderr_str()
+                ));
+            }
             return Err(format!(
                 "python did not produce a profile (exit {}): {err}\n{}",
                 output.exit_code(),
@@ -262,7 +264,9 @@ fn profile_python(words: &[String], cwd: &Path) -> Result<ProfileReport, String>
             ));
         }
     };
-    let _ = fs::remove_dir_all(&dir);
+    if fs::remove_dir_all(&dir).is_err() {
+        // Best-effort cleanup of our private temp dir.
+    }
     parse_python_profile(&text, cwd)
 }
 
@@ -271,8 +275,7 @@ fn path_under_cwd(file: &str, cwd: &Path) -> bool {
         return false;
     }
     let cwd_canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let cwd_str = cwd_canon.to_string_lossy();
-    file.starts_with(cwd_str.as_ref())
+    Path::new(file).starts_with(&cwd_canon)
 }
 
 pub fn parse_python_profile(text: &str, cwd: &Path) -> Result<ProfileReport, String> {

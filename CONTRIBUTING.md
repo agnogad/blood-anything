@@ -56,6 +56,7 @@ cargo test
 cargo run -- demo --cwd "$(mktemp -d)"
 cargo package --list --allow-dirty
 npm pack --dry-run
+node --test scripts/npm-launcher.test.mjs
 node bin/blood-anything.js --version
 ```
 
